@@ -1,66 +1,56 @@
 ﻿import { query } from '../db/pool.js';
 
-const runningCampaigns = new Set();
-function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+const EXOTEL_SID = process.env.EXOTEL_SID || '';
+const EXOTEL_API_KEY = process.env.EXOTEL_API_KEY || '';
+const EXOTEL_API_TOKEN = process.env.EXOTEL_API_TOKEN || '';
+const EXOTEL_SUBDOMAIN = process.env.EXOTEL_SUBDOMAIN || 'api.exotel.com';
+const EXOTEL_PHONE_NUMBER = process.env.EXOTEL_PHONE_NUMBER || process.env.EXOPHONE || '09513886363';
+const EXOTEL_CALLER_ID = process.env.EXOTEL_CALLER_ID || EXOTEL_PHONE_NUMBER;
+const EXOTEL_APP_ID = process.env.EXOTEL_APP_ID || '';
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
 
 function normalizePhone(raw) {
-  const digits = String(raw || '').replace(/[^\d+]/g, '');
-  if (!digits) return '';
-  if (digits.startsWith('+')) return digits;
+  if (!raw) return null;
+  const digits = String(raw).replace(/[^\d]/g, '');
+  if (digits.length < 10) return null;
   if (digits.length === 10) return `0${digits}`;
+  if (digits.length === 12 && digits.startsWith('91')) return `0${digits.slice(2)}`;
+  if (digits.length === 11 && digits.startsWith('0')) return digits;
   return digits;
 }
 
-function getExotelBaseHost() {
-  const raw = (process.env.EXOTEL_SUBDOMAIN || 'api.exotel.com').trim();
-  return raw.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-}
-
 function hasExotelConfig() {
-  return Boolean(
-    process.env.EXOTEL_SID &&
-    process.env.EXOTEL_API_KEY &&
-    process.env.EXOTEL_API_TOKEN &&
-    (process.env.EXOTEL_PHONE_NUMBER || process.env.EXOTEL_EXOPHONE)
-  );
+  return Boolean(EXOTEL_SID && EXOTEL_API_KEY && EXOTEL_API_TOKEN);
 }
 
-async function placeExotelCall(contact, campaign) {
-  const sid = process.env.EXOTEL_SID.trim();
-  const apiKey = process.env.EXOTEL_API_KEY.trim();
-  const apiToken = process.env.EXOTEL_API_TOKEN.trim();
-  const callerId = (process.env.EXOTEL_PHONE_NUMBER || process.env.EXOTEL_EXOPHONE).trim();
-  const host = getExotelBaseHost();
-  const toPhone = normalizePhone(contact.phone || contact.phone_number);
-
-  if (!toPhone) {
-    throw new Error('Contact phone number missing/invalid');
-  }
-
-  const publicBase = (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
-  const statusCallbackUrl = publicBase
-    ? `${publicBase}/api/webhooks/exotel/status`
-    : '';
-
-  const flowUrl = (process.env.EXOTEL_FLOW_URL || '').trim()
-    || `http://my.exotel.com/${sid}/exoml/start_voice/${process.env.EXOTEL_APP_ID || ''}`;
-
-  const endpoint = `https://${host}/v1/Accounts/${encodeURIComponent(sid)}/Calls/connect.json`;
-  const authHeader = 'Basic ' + Buffer.from(`${apiKey}:${apiToken}`).toString('base64');
+async function placeExotelCall({ toPhone, contactId, campaignId, runId }) {
+  const url = `https://${EXOTEL_SUBDOMAIN}/v1/Accounts/${encodeURIComponent(EXOTEL_SID)}/Calls/connect.json`;
+  const authHeader = 'Basic ' + Buffer.from(`${EXOTEL_API_KEY}:${EXOTEL_API_TOKEN}`).toString('base64');
 
   const params = new URLSearchParams();
-  params.set('From', toPhone);
-  params.set('CallerId', callerId);
-  if (process.env.EXOTEL_FLOW_URL || process.env.EXOTEL_APP_ID) {
-    params.set('Url', flowUrl);
-  }
-  params.set('CustomField', JSON.stringify({ contact_id: contact.id, campaign_id: campaign.id }));
-  if (statusCallbackUrl) {
-    params.set('StatusCallback', statusCallbackUrl);
-    params.append('StatusCallbackEvents[0]', 'terminal');
+  params.set('From', EXOTEL_CALLER_ID);
+  params.set('To', toPhone);
+  params.set('CallerId', EXOTEL_CALLER_ID);
+
+  if (EXOTEL_APP_ID) {
+    params.set('Url', `http://my.exotel.com/${EXOTEL_SID}/exoml/start_voice/${EXOTEL_APP_ID}`);
   }
 
-  const res = await fetch(endpoint, {
+  const customField = JSON.stringify({
+    contact_id: contactId,
+    campaign_id: campaignId,
+    run_id: runId || null,
+  });
+  params.set('CustomField', customField);
+
+  if (PUBLIC_BASE_URL) {
+    const callbackUrl = `${PUBLIC_BASE_URL}/api/webhooks/exotel/status`;
+    params.set('StatusCallback', callbackUrl);
+    params.set('StatusCallbackEvents[0]', 'terminal');
+    params.set('StatusCallbackContentType', 'application/json');
+  }
+
+  const res = await fetch(url, {
     method: 'POST',
     headers: {
       Authorization: authHeader,
@@ -70,123 +60,98 @@ async function placeExotelCall(contact, campaign) {
   });
 
   const text = await res.text();
-  let data = {};
-  try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = { raw: text };
+  }
 
   if (!res.ok) {
-    const msg = data?.RestException?.Message || data?.message || text || `HTTP ${res.status}`;
-    throw new Error(`Exotel API error (${res.status}): ${msg}`);
+    const errMsg =
+      parsed?.RestException?.Message ||
+      parsed?.message ||
+      text ||
+      `Exotel HTTP ${res.status}`;
+    throw new Error(`Exotel API error (${res.status}): ${errMsg}`);
   }
 
-  const callObj = data?.Call || data;
-  const providerCallSid = callObj?.Sid || callObj?.CallSid || `exotel_${Date.now()}_${contact.id}`;
-  const status = String(callObj?.Status || 'queued').toLowerCase();
+  const callSid =
+    parsed?.Call?.Sid ||
+    parsed?.Sid ||
+    `exotel_${Date.now()}_${contactId}`;
+
+  return { callSid, raw: parsed };
+}
+
+export async function processContact({ contact, campaign, runId = null }) {
+  const contactId = contact?.id;
+  const campaignId = contact?.campaign_id ?? campaign?.id;
+
+  const rawPhone = contact?.phone_e164 || contact?.phone || contact?.phone_number;
+  const toPhone = normalizePhone(rawPhone);
+
+  if (!toPhone) {
+    const errMsg = 'Contact phone number missing/invalid';
+    if (contactId) {
+      await query(
+        `UPDATE contacts
+         SET call_status = 'failed',
+             attempts = COALESCE(attempts, 0) + 1,
+             last_error = $2,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [contactId, errMsg]
+      );
+    }
+    throw new Error(errMsg);
+  }
+
+  await query(
+    `UPDATE contacts
+     SET call_status = 'dialing',
+         attempts = COALESCE(attempts, 0) + 1,
+         last_error = NULL,
+         updated_at = NOW()
+     WHERE id = $1`,
+    [contactId]
+  );
+
+  let providerCallSid;
+  let status = 'queued';
+
+  if (hasExotelConfig()) {
+    const exotelRes = await placeExotelCall({ toPhone, contactId, campaignId, runId });
+    providerCallSid = exotelRes.callSid;
+    status = 'initiated';
+  } else {
+    providerCallSid = `stub_${Date.now()}_${contactId}`;
+    status = 'completed';
+  }
+
+  await query(
+    `INSERT INTO call_logs (contact_id, provider_call_sid, status, duration_sec)
+     VALUES ($1, $2, $3, 0)
+     ON CONFLICT (provider_call_sid) DO UPDATE
+     SET status = EXCLUDED.status`,
+    [contactId, providerCallSid, status]
+  );
+
+  if (!hasExotelConfig()) {
+    await query(
+      `UPDATE contacts
+       SET call_status = 'completed',
+           updated_at = NOW()
+       WHERE id = $1`,
+      [contactId]
+    );
+  }
 
   return {
+    ok: true,
+    contactId,
     providerCallSid,
+    toPhone,
     status,
-    note: `Exotel call placed (${status})`,
   };
-}
-
-async function placeCallStub(contact, campaign) {
-  if (!hasExotelConfig()) {
-    await sleep(150);
-    return {
-      providerCallSid: `stub_${Date.now()}_${contact.id}`,
-      status: 'stub-queued',
-      note: 'Exotel env vars not fully set; simulated call placement.',
-    };
-  }
-  return placeExotelCall(contact, campaign);
-}
-
-async function processContact(contact, campaign) {
-  const clientSid = `local_${contact.id}_${Date.now()}`;
-  try {
-    await query("UPDATE contacts SET call_status='dialing', attempts = attempts + 1, updated_at=NOW(), last_error=NULL WHERE id=$1", [contact.id]);
-    await query(
-      `INSERT INTO call_logs (contact_id, provider_call_sid, status)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (provider_call_sid) DO NOTHING`,
-      [contact.id, clientSid, 'dialing']
-    );
-
-    const result = await placeCallStub(contact, campaign);
-    await query(
-      'UPDATE call_logs SET provider_call_sid=$1, status=$2 WHERE contact_id=$3 AND provider_call_sid=$4',
-      [result.providerCallSid, result.status, contact.id, clientSid]
-    );
-
-    if (!hasExotelConfig()) {
-      await query(
-        "UPDATE contacts SET call_status='completed', interest_status='uncertain', updated_at=NOW(), last_error=$2 WHERE id=$1",
-        [contact.id, result.note]
-      );
-      await query(
-        "UPDATE call_logs SET status='completed', duration_sec=0, classification_reason=$2 WHERE contact_id=$1 AND provider_call_sid=$3",
-        [contact.id, 'Stub call: no telephony connected; marked uncertain.', result.providerCallSid]
-      );
-    }
-  } catch (err) {
-    console.error('processContact error', { contactId: contact.id, err: err.message });
-    const attemptsRes = await query('SELECT attempts FROM contacts WHERE id=$1', [contact.id]);
-    const attempts = attemptsRes.rows[0]?.attempts ?? 1;
-    const maxRetries = Number(campaign.max_retries ?? 1);
-    const finalStatus = attempts >= (maxRetries + 1) ? 'failed' : 'ready';
-    await query('UPDATE contacts SET call_status=$2, last_error=$3, updated_at=NOW() WHERE id=$1', [contact.id, finalStatus, err.message.slice(0, 1000)]);
-    await query('UPDATE call_logs SET status=$2, classification_reason=$3 WHERE contact_id=$1 AND provider_call_sid=$4', [contact.id, 'failed', `Dial error: ${err.message}`.slice(0, 1000), clientSid]);
-  }
-}
-
-export async function startCampaignRun(campaignId, { concurrency = 2 } = {}) {
-  if (runningCampaigns.has(String(campaignId))) {
-    return { started: false, reason: 'Campaign is already running in this process.' };
-  }
-  runningCampaigns.add(String(campaignId));
-
-  (async () => {
-    try {
-      const campRes = await query('SELECT * FROM campaigns WHERE id=$1', [campaignId]);
-      const campaign = campRes.rows[0];
-      if (!campaign) return;
-      const maxRetries = Number(campaign.max_retries ?? 1);
-
-      while (true) {
-        const current = await query('SELECT status FROM campaigns WHERE id=$1', [campaignId]);
-        if (current.rows[0]?.status !== 'running') break;
-
-        const batch = await query(
-          `SELECT * FROM contacts
-           WHERE campaign_id=$1 AND call_status='ready' AND attempts <= $2
-           ORDER BY id ASC
-           LIMIT $3`,
-          [campaignId, maxRetries, concurrency]
-        );
-
-        if (batch.rows.length === 0) {
-          const dialing = await query("SELECT COUNT(*)::int AS c FROM contacts WHERE campaign_id=$1 AND call_status='dialing'", [campaignId]);
-          if ((dialing.rows[0]?.c || 0) === 0) {
-            await query("UPDATE campaigns SET status='completed' WHERE id=$1 AND status='running'", [campaignId]);
-            break;
-          }
-          await sleep(1000);
-          continue;
-        }
-
-        await Promise.all(batch.rows.map((c) => processContact(c, campaign)));
-        await sleep(200);
-      }
-    } catch (err) {
-      console.error('Campaign runner error', { campaignId, err });
-    } finally {
-      runningCampaigns.delete(String(campaignId));
-    }
-  })().catch((err) => console.error('Unhandled campaign runner error', err));
-
-  return { started: true };
-}
-
-export function isCampaignRunningLocally(campaignId) {
-  return runningCampaigns.has(String(campaignId));
 }
