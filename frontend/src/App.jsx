@@ -1,7 +1,8 @@
 ﻿import React, { useEffect, useMemo, useState } from 'react';
 import {
   Phone, Upload, Play, Users, ListChecks, Activity, BarChart3, AlertTriangle,
-  Search, Download, RefreshCw, CheckCircle2, XCircle, Clock3, ChevronDown, ChevronRight
+  Search, Download, RefreshCw, CheckCircle2, XCircle, Clock3, ChevronDown, ChevronRight,
+  X, ArrowUpRight, Loader2
 } from 'lucide-react';
 
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
@@ -45,35 +46,47 @@ const views = [
   { key: 'orphans', label: 'Orphan Webhooks', icon: AlertTriangle },
 ];
 
-function Badge({ tone = 'slate', children }) {
+const METRIC_FILTERS = {
+  total: { label: 'Total Contacts', description: 'All contacts in the selected campaign (classified view)', filter: () => true, interestParam: 'all' },
+  ready: { label: 'Ready', description: 'Contacts with call status "ready"', filter: (c) => c.call_status === 'ready', interestParam: 'all' },
+  called: { label: 'Called', description: 'Contacts where call status is not "ready"', filter: (c) => c.call_status && c.call_status !== 'ready', interestParam: 'all' },
+  interested: { label: 'Interested', description: 'Contacts classified as interested', filter: (c) => c.interest_status === 'yes', interestParam: 'yes' },
+  not_interested: { label: 'Not Interested', description: 'Contacts classified as not interested', filter: (c) => c.interest_status === 'no', interestParam: 'no' },
+  uncertain: { label: 'Uncertain', description: 'Contacts classified as uncertain / unclassified', filter: (c) => c.interest_status === 'uncertain', interestParam: 'uncertain' },
+};
+
+function Badge({ tone = 'neutral', children }) {
   const tones = {
-    slate: 'bg-slate-100 text-slate-700',
-    green: 'bg-emerald-50 text-emerald-700',
-    amber: 'bg-amber-50 text-amber-700',
-    red: 'bg-rose-50 text-rose-700',
-    blue: 'bg-blue-50 text-blue-700',
+    neutral: 'bg-[#F4F4F5] text-[#3F3F46] border-[#EAEAEA]',
+    green: 'bg-[#ECFDF5] text-[#065F46] border-[#D1FAE5]',
+    red: 'bg-[#FEF2F2] text-[#991B1B] border-[#FECACA]',
+    amber: 'bg-[#FFFBEB] text-[#92400E] border-[#FDE68A]',
+    blue: 'bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]',
   };
-  return <span className={`inline-flex items-center rounded-full px-2.5 py-1 text-xs font-medium ${tones[tone] || tones.slate}`}>{children}</span>;
+  return <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[12px] font-medium font-mono tabular-nums ${tones[tone] || tones.neutral}`}>{children}</span>;
 }
 
-function StatCard({ label, value, icon: Icon, tone = 'blue' }) {
-  const toneMap = {
-    blue: 'text-blue-600 bg-blue-50',
-    green: 'text-emerald-600 bg-emerald-50',
-    amber: 'text-amber-600 bg-amber-50',
-    rose: 'text-rose-600 bg-rose-50',
-    slate: 'text-slate-600 bg-slate-100',
-  };
+function StatCard({ label, value, icon: Icon, active, onClick }) {
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-soft">
-      <div className="flex items-center justify-between">
-        <div>
-          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">{label}</p>
-          <p className="mt-2 text-2xl font-semibold text-slate-900">{value ?? '-'}</p>
+    <button
+      type="button"
+      onClick={onClick}
+      className={`group rounded-[8px] border bg-white p-4 text-left transition-all duration-150 ${active ? 'border-[#171717] ring-1 ring-[#171717]' : 'border-[#EAEAEA] hover:border-[#171717]'} cursor-pointer`}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#666666]">{label}</p>
+          <p className="mt-2 text-[24px] font-semibold leading-none tracking-[-0.02em] text-[#171717] font-mono tabular-nums">{value ?? '-'}</p>
         </div>
-        <div className={`rounded-lg p-2 ${toneMap[tone] || toneMap.blue}`}><Icon size={18} /></div>
+        <div className="rounded-[6px] border border-[#EAEAEA] bg-[#FAFAFA] p-2 text-[#666666] group-hover:border-[#D4D4D4]">
+          <Icon size={16} strokeWidth={1.8} />
+        </div>
       </div>
-    </div>
+      <div className="mt-3 flex items-center gap-1 text-[11px] font-medium text-[#888888]">
+        <span className="opacity-0 transition-opacity group-hover:opacity-100">View</span>
+        <ArrowUpRight size={12} className="opacity-0 transition-opacity group-hover:opacity-100" />
+      </div>
+    </button>
   );
 }
 
@@ -84,6 +97,27 @@ function formatDate(v) {
   return d.toLocaleString();
 }
 
+function callStatusTone(status) {
+  if (status === 'completed') return 'green';
+  if (status === 'failed') return 'red';
+  if (status === 'dialing') return 'blue';
+  if (status === 'ready') return 'neutral';
+  return 'neutral';
+}
+
+function interestTone(status) {
+  if (status === 'yes' || status === 'interested') return 'green';
+  if (status === 'no' || status === 'not_interested') return 'red';
+  if (status === 'uncertain') return 'amber';
+  return 'neutral';
+}
+
+function interestLabel(status) {
+  if (status === 'yes') return 'interested';
+  if (status === 'no') return 'not interested';
+  if (!status || status === 'unclassified') return 'unclassified';
+  return status;
+}
 export default function App() {
   const [active, setActive] = useState('launcher');
   const [campaigns, setCampaigns] = useState([]);
@@ -93,6 +127,8 @@ export default function App() {
   const [leads, setLeads] = useState([]);
   const [orphans, setOrphans] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState(null);
   const [notice, setNotice] = useState(null);
   const [error, setError] = useState(null);
   const [newCampaign, setNewCampaign] = useState({ name: '', pitch_mode: 'tts', pitch_text: '', pitch_audio_url: '', max_retries: 1 });
@@ -101,6 +137,10 @@ export default function App() {
   const [leadFilter, setLeadFilter] = useState('yes');
   const [leadSearch, setLeadSearch] = useState('');
   const [expandedLead, setExpandedLead] = useState(null);
+  const [metricFilter, setMetricFilter] = useState(null);
+  const [filterContacts, setFilterContacts] = useState([]);
+  const [filterLoading, setFilterLoading] = useState(false);
+  const [filterError, setFilterError] = useState(null);
 
   const selectedCampaign = useMemo(() => campaigns.find((c) => String(c.id) === String(selectedId)) || null, [campaigns, selectedId]);
 
@@ -110,31 +150,101 @@ export default function App() {
     setCampaigns(list);
     if (selectNewest && list[0]) setSelectedId(String(list[0].id));
     else if (!selectedId && list[0]) setSelectedId(String(list[0].id));
+    return list;
   }
-  async function refreshSelected() {
-    if (!selectedId) return;
-    const [s, r] = await Promise.all([API.summary(selectedId), API.runs(selectedId)]);
+  async function refreshSelected(campaignId = selectedId) {
+    if (!campaignId) return;
+    const [s, r] = await Promise.all([API.summary(campaignId), API.runs(campaignId)]);
     setSummary(s);
     setRuns(r.runs || []);
   }
-  async function refreshLeads() {
-    const data = await API.leads({ interest: leadFilter, search: leadSearch, ...(selectedId ? { campaign_id: selectedId } : {}) });
+  async function refreshLeads(campaignId = selectedId, interest = leadFilter, search = leadSearch) {
+    const params = { interest, search };
+    if (campaignId) params.campaign_id = campaignId;
+    const data = await API.leads(params);
     setLeads(data.leads || []);
+    return data.leads || [];
   }
   async function refreshOrphans() {
     const data = await API.orphans();
     setOrphans(data.orphans || []);
   }
 
+  async function fetchContactsForFilter(key, campaignId = selectedId) {
+    if (!campaignId) { setFilterContacts([]); return; }
+    const meta = METRIC_FILTERS[key];
+    if (!meta) return;
+    setFilterLoading(true);
+    setFilterError(null);
+    try {
+      // Leads endpoint returns classified contacts (yes/no/uncertain). Fetch all buckets and merge.
+      // Unclassified-only contacts may not appear in this list; counts still come from summary.
+      const [yes, no, unc] = await Promise.all([
+        API.leads({ interest: 'yes', ...(campaignId ? { campaign_id: campaignId } : {}) }),
+        API.leads({ interest: 'no', ...(campaignId ? { campaign_id: campaignId } : {}) }),
+        API.leads({ interest: 'uncertain', ...(campaignId ? { campaign_id: campaignId } : {}) }),
+      ]);
+      const merged = [...(yes.leads || []), ...(no.leads || []), ...(unc.leads || [])];
+      const seen = new Set();
+      const rows = merged.filter((r) => {
+        const k = r.contact_id;
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+      setFilterContacts(rows.filter(meta.filter));
+    } catch (e) {
+      setFilterError(e.message);
+      setFilterContacts([]);
+    } finally {
+      setFilterLoading(false);
+    }
+  }
+
+
   useEffect(() => { refreshCampaigns().catch((e) => setError(e.message)); }, []);
-  useEffect(() => { if (selectedId) refreshSelected().catch((e) => setError(e.message)); }, [selectedId]);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    refreshSelected(selectedId).catch((e) => setError(e.message));
+    setMetricFilter(null);
+    setFilterContacts([]);
+  }, [selectedId]);
+
   useEffect(() => { if (active === 'leads') refreshLeads().catch((e) => setError(e.message)); }, [active, leadFilter, selectedId]);
+
   useEffect(() => { if (active === 'orphans') refreshOrphans().catch((e) => setError(e.message)); }, [active]);
+
   useEffect(() => {
     if (!selectedId || !['pipeline', 'runs', 'launcher'].includes(active)) return;
-    const t = setInterval(() => { refreshSelected().catch(() => {}); }, 5000);
+    const t = setInterval(() => { refreshSelected(selectedId).catch(() => {}); }, 5000);
     return () => clearInterval(t);
   }, [selectedId, active]);
+
+  useEffect(() => {
+    if (!metricFilter || !selectedId) return;
+    fetchContactsForFilter(metricFilter, selectedId);
+  }, [metricFilter, selectedId]);
+
+  async function onRefresh() {
+    setRefreshing(true);
+    setError(null);
+    try {
+      const list = await refreshCampaigns();
+      const activeId = selectedId || (list[0] && String(list[0].id));
+      const tasks = [];
+      if (activeId) tasks.push(refreshSelected(activeId));
+      if (active === 'leads' && activeId) tasks.push(refreshLeads(activeId));
+      if (active === 'orphans') tasks.push(refreshOrphans());
+      if (metricFilter && activeId) tasks.push(fetchContactsForFilter(metricFilter, activeId));
+      await Promise.all(tasks);
+      setLastUpdated(new Date());
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
   async function onCreateCampaign(e) {
     e.preventDefault();
@@ -161,6 +271,7 @@ export default function App() {
       setUploadFile(null);
       e.target.reset();
       await refreshSelected();
+      if (metricFilter) await fetchContactsForFilter(metricFilter, selectedId);
     } catch (err) { setError(err.message); } finally { setLoading(false); }
   }
 
@@ -173,6 +284,7 @@ export default function App() {
       setNotice(data.inserted ? `Contact added (${data.contact.phone_e164}).` : 'Contact already exists for this campaign.');
       setSingleContact({ name: '', phone: '' });
       await refreshSelected();
+      if (metricFilter) await fetchContactsForFilter(metricFilter, selectedId);
     } catch (err) { setError(err.message); } finally { setLoading(false); }
   }
 
@@ -201,128 +313,210 @@ export default function App() {
 
   const s = summary?.summary || {};
   const run = runs[0];
+  const metricCount = (key) => {
+    if (key === 'total') return s.total ?? 0;
+    if (key === 'ready') return s.ready ?? 0;
+    if (key === 'called') return s.called ?? 0;
+    if (key === 'interested') return s.interested ?? 0;
+    if (key === 'not_interested') return s.not_interested ?? 0;
+    if (key === 'uncertain') return s.uncertain ?? 0;
+    return 0;
+  };
+
+  const inputCls = "w-full h-9 rounded-[6px] border border-[#EAEAEA] bg-white px-3 text-sm text-[#171717] placeholder:text-[#888888] outline-none transition-colors focus:border-[#171717]";
+  const labelCls = "mb-1.5 block text-[13px] font-medium text-[#171717]";
+  const primaryBtn = "inline-flex h-9 items-center justify-center gap-2 rounded-[6px] bg-[#171717] px-4 text-sm font-medium text-white transition-colors hover:bg-[#333333] disabled:opacity-50 disabled:cursor-not-allowed";
+  const secondaryBtn = "inline-flex h-9 items-center justify-center gap-2 rounded-[6px] border border-[#EAEAEA] bg-white px-3 text-sm font-medium text-[#171717] transition-colors hover:bg-[#F5F5F5] disabled:opacity-50 disabled:cursor-not-allowed";
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
-      <div className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
-          <div className="flex items-center gap-3">
-            <div className="rounded-lg bg-blue-600 p-2 text-white"><Phone size={18} /></div>
-            <div>
-              <h1 className="text-lg font-semibold">Call Console</h1>
-              <p className="text-xs text-slate-500">Outbound Voice AI Agent · Phase 1</p>
+    <div className="min-h-screen bg-[#FAFAFA] text-[#171717]">
+      <header className="sticky top-0 z-30 border-b border-[#EAEAEA] bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/90">
+        <div className="mx-auto flex h-[56px] max-w-[1400px] items-center justify-between gap-4 px-6">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-[#EAEAEA] bg-[#FAFAFA] text-[#171717]">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="2" y="2" width="5" height="5" rx="1.2" fill="#171717"/>
+                <rect x="9" y="2" width="5" height="5" rx="1.2" fill="#D4D4D4"/>
+                <rect x="2" y="9" width="5" height="5" rx="1.2" fill="#D4D4D4"/>
+                <rect x="9" y="9" width="5" height="5" rx="1.2" fill="#171717"/>
+              </svg>
+            </div>
+            <div className="flex items-center gap-2 min-w-0">
+              <h1 className="text-[15px] font-semibold tracking-[-0.01em] text-[#171717]">Call Console</h1>
+              <span className="hidden sm:inline-flex items-center rounded-full border border-[#EAEAEA] bg-[#FAFAFA] px-2 py-0.5 text-[11px] font-medium font-mono text-[#666666]">Phase 1</span>
             </div>
           </div>
           <div className="flex items-center gap-3">
-            <select className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
+            {lastUpdated && <span className="hidden md:inline text-[12px] font-mono text-[#888888] tabular-nums">Updated {lastUpdated.toLocaleTimeString()}</span>}
+            <select className="h-9 max-w-[280px] rounded-[6px] border border-[#EAEAEA] bg-white px-3 text-sm text-[#171717] outline-none transition-colors focus:border-[#171717]" value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
               <option value="">Select campaign</option>
               {campaigns.map((c) => <option key={c.id} value={c.id}>#{c.id} · {c.name} ({c.status})</option>)}
             </select>
-            <button onClick={() => { refreshCampaigns(); if (selectedId) refreshSelected(); if (active === 'leads') refreshLeads(); if (active === 'orphans') refreshOrphans(); }}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm hover:bg-slate-50">
-              <RefreshCw size={14} /> Refresh
+            <button onClick={onRefresh} disabled={refreshing} className={secondaryBtn}>
+              {refreshing ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+              <span className="hidden sm:inline">{refreshing ? 'Refreshing...' : 'Refresh'}</span>
             </button>
           </div>
         </div>
-        <div className="mx-auto flex max-w-7xl gap-1 px-6">
-          {views.map((v) => {
-            const Icon = v.icon;
-            const activeView = active === v.key;
-            return (
-              <button key={v.key} onClick={() => setActive(v.key)}
-                className={`inline-flex items-center gap-2 border-b-2 px-3 py-3 text-sm ${activeView ? 'border-blue-600 text-blue-700' : 'border-transparent text-slate-600 hover:text-slate-900'}`}>
-                <Icon size={15} /> {v.label}
-              </button>
-            );
-          })}
+        <div className="mx-auto max-w-[1400px] px-6">
+          <div className="flex gap-1 overflow-x-auto">
+            {views.map((v) => {
+              const Icon = v.icon;
+              const activeView = active === v.key;
+              return (
+                <button key={v.key} onClick={() => setActive(v.key)}
+                  className={`inline-flex items-center gap-2 whitespace-nowrap border-b-2 px-3 py-3 text-[13px] font-medium transition-colors ${activeView ? 'border-[#171717] text-[#171717]' : 'border-transparent text-[#666666] hover:text-[#171717]'}`}>
+                  <Icon size={14} strokeWidth={1.8} /> {v.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
+      </header>
 
-      <main className="mx-auto max-w-7xl space-y-6 px-6 py-6">
-        {notice && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{notice}</div>}
-        {error && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{error}</div>}
+      <main className="mx-auto max-w-[1400px] space-y-6 px-6 py-6">
+        {notice && <div className="flex items-start justify-between gap-3 rounded-[8px] border border-[#D1FAE5] bg-[#ECFDF5] px-4 py-3 text-[13px] text-[#065F46]"><span>{notice}</span><button onClick={() => setNotice(null)} className="text-[#065F46]/70 hover:text-[#065F46]"><X size={14} /></button></div>}
+        {error && <div className="flex items-start justify-between gap-3 rounded-[8px] border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-[13px] text-[#991B1B]"><span>{error}</span><button onClick={() => setError(null)} className="text-[#991B1B]/70 hover:text-[#991B1B]"><X size={14} /></button></div>}
 
         {active === 'launcher' && (
           <>
             <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
-              <StatCard label="Total contacts" value={s.total ?? 0} icon={Users} tone="slate" />
-              <StatCard label="Ready" value={s.ready ?? 0} icon={Clock3} tone="blue" />
-              <StatCard label="Called" value={s.called ?? 0} icon={Phone} tone="amber" />
-              <StatCard label="Interested" value={s.interested ?? 0} icon={CheckCircle2} tone="green" />
-              <StatCard label="Not interested" value={s.not_interested ?? 0} icon={XCircle} tone="rose" />
-              <StatCard label="Uncertain" value={s.uncertain ?? 0} icon={AlertTriangle} tone="amber" />
+              <StatCard label="Total Contacts" value={s.total ?? 0} icon={Users} active={metricFilter === 'total'} onClick={() => setMetricFilter((v) => v === 'total' ? null : 'total')} />
+              <StatCard label="Ready" value={s.ready ?? 0} icon={Clock3} active={metricFilter === 'ready'} onClick={() => setMetricFilter((v) => v === 'ready' ? null : 'ready')} />
+              <StatCard label="Called" value={s.called ?? 0} icon={Phone} active={metricFilter === 'called'} onClick={() => setMetricFilter((v) => v === 'called' ? null : 'called')} />
+              <StatCard label="Interested" value={s.interested ?? 0} icon={CheckCircle2} active={metricFilter === 'interested'} onClick={() => setMetricFilter((v) => v === 'interested' ? null : 'interested')} />
+              <StatCard label="Not Interested" value={s.not_interested ?? 0} icon={XCircle} active={metricFilter === 'not_interested'} onClick={() => setMetricFilter((v) => v === 'not_interested' ? null : 'not_interested')} />
+              <StatCard label="Uncertain" value={s.uncertain ?? 0} icon={AlertTriangle} active={metricFilter === 'uncertain'} onClick={() => setMetricFilter((v) => v === 'uncertain' ? null : 'uncertain')} />
             </div>
 
-            <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-              <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-soft">
-                <h2 className="text-base font-semibold">Campaign Setup</h2>
-                <p className="mt-1 text-sm text-slate-500">Create a campaign and choose TTS or audio pitch.</p>
-                <form onSubmit={onCreateCampaign} className="mt-4 space-y-3">
+            {metricFilter && (
+              <div className="rounded-[8px] border border-[#EAEAEA] bg-white">
+                <div className="flex items-start justify-between gap-4 border-b border-[#EAEAEA] px-5 py-4">
                   <div>
-                    <label className="mb-1 block text-sm font-medium text-slate-700">Campaign name</label>
-                    <input className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" value={newCampaign.name} onChange={(e) => setNewCampaign((v) => ({ ...v, name: e.target.value }))} placeholder="e.g. Pune real-estate outreach" required />
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-[14px] font-semibold text-[#171717]">{METRIC_FILTERS[metricFilter].label}</h2>
+                      <span className="rounded-full border border-[#EAEAEA] bg-[#FAFAFA] px-2 py-0.5 text-[11px] font-mono text-[#666666] tabular-nums">{filterContacts.length}</span>
+                    </div>
+                    <p className="mt-1 text-[13px] text-[#666666]">{METRIC_FILTERS[metricFilter].description}{selectedCampaign ? ` · ${selectedCampaign.name}` : ''}</p>
+                    {(metricFilter === 'total' || metricFilter === 'ready' || metricFilter === 'called') && (
+                      <p className="mt-1 text-[12px] text-[#888888]">Showing contacts with classification records. Summary counts above remain authoritative.</p>
+                    )}
+                  </div>
+                  <button onClick={() => setMetricFilter(null)} className={secondaryBtn}><X size={14} /> Close</button>
+                </div>
+                <div className="overflow-x-auto">
+                  {filterLoading ? (
+                    <div className="flex items-center gap-2 px-5 py-10 text-[13px] text-[#666666]"><Loader2 size={14} className="animate-spin" /> Loading contacts...</div>
+                  ) : filterError ? (
+                    <div className="px-5 py-10 text-[13px] text-[#991B1B]">{filterError}</div>
+                  ) : filterContacts.length === 0 ? (
+                    <div className="px-5 py-10 text-center text-[13px] text-[#666666]">No contacts in this category.</div>
+                  ) : (
+                    <table className="min-w-full text-[13px]">
+                      <thead>
+                        <tr className="border-b border-[#EAEAEA] text-left text-[#666666]">
+                          <th className="px-5 py-3 font-medium">Name</th>
+                          <th className="px-5 py-3 font-medium">Phone</th>
+                          <th className="px-5 py-3 font-medium">Call Status</th>
+                          <th className="px-5 py-3 font-medium">Interest / Outcome</th>
+                          <th className="px-5 py-3 font-medium">Attempts</th>
+                          <th className="px-5 py-3 font-medium">Last Error</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filterContacts.map((c) => (
+                          <tr key={c.contact_id} className="border-b border-[#F0F0F0] last:border-0 hover:bg-[#FAFAFA]">
+                            <td className="px-5 py-3 text-[#171717]">{c.name || <span className="text-[#888888]">-</span>}</td>
+                            <td className="px-5 py-3 font-mono text-[12px] text-[#171717] tabular-nums">{c.phone_e164 || '-'}</td>
+                            <td className="px-5 py-3"><Badge tone={callStatusTone(c.call_status)}>{c.call_status || 'unknown'}</Badge></td>
+                            <td className="px-5 py-3"><Badge tone={interestTone(c.interest_status)}>{interestLabel(c.interest_status)}</Badge></td>
+                            <td className="px-5 py-3 font-mono text-[12px] text-[#666666] tabular-nums">{c.attempts ?? 0}</td>
+                            <td className="px-5 py-3 max-w-[280px] truncate text-[12px] text-[#888888]" title={c.classification_reason || ''}>{c.call_status === 'failed' ? (c.classification_reason || 'See logs') : '-'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+              <div className="rounded-[8px] border border-[#EAEAEA] bg-white p-5">
+                <div className="mb-5">
+                  <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#171717]">Campaign Setup</h2>
+                  <p className="mt-1 text-[13px] text-[#666666]">Create a campaign and choose TTS or audio pitch.</p>
+                </div>
+                <form onSubmit={onCreateCampaign} className="space-y-4">
+                  <div>
+                    <label className={labelCls}>Campaign name</label>
+                    <input className={inputCls} value={newCampaign.name} onChange={(e) => setNewCampaign((v) => ({ ...v, name: e.target.value }))} placeholder="e.g. Pune real-estate outreach" required />
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="mb-1 block text-sm font-medium text-slate-700">Pitch mode</label>
-                      <select className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" value={newCampaign.pitch_mode} onChange={(e) => setNewCampaign((v) => ({ ...v, pitch_mode: e.target.value }))}>
+                      <label className={labelCls}>Pitch mode</label>
+                      <select className={inputCls} value={newCampaign.pitch_mode} onChange={(e) => setNewCampaign((v) => ({ ...v, pitch_mode: e.target.value }))}>
                         <option value="tts">TTS (text)</option>
                         <option value="audio">Audio URL</option>
                       </select>
                     </div>
                     <div>
-                      <label className="mb-1 block text-sm font-medium text-slate-700">Max retries</label>
-                      <input type="number" min="0" max="5" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" value={newCampaign.max_retries} onChange={(e) => setNewCampaign((v) => ({ ...v, max_retries: e.target.value }))} />
+                      <label className={labelCls}>Max retries</label>
+                      <input type="number" min="0" max="5" className={inputCls} value={newCampaign.max_retries} onChange={(e) => setNewCampaign((v) => ({ ...v, max_retries: e.target.value }))} />
                     </div>
                   </div>
                   {newCampaign.pitch_mode === 'tts' ? (
                     <div>
-                      <label className="mb-1 block text-sm font-medium text-slate-700">Pitch text</label>
-                      <textarea rows={4} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" value={newCampaign.pitch_text} onChange={(e) => setNewCampaign((v) => ({ ...v, pitch_text: e.target.value }))} placeholder="Hello, this is..." required />
+                      <label className={labelCls}>Pitch text</label>
+                      <textarea rows={4} className="w-full rounded-[6px] border border-[#EAEAEA] bg-white px-3 py-2 text-sm text-[#171717] placeholder:text-[#888888] outline-none transition-colors focus:border-[#171717]" value={newCampaign.pitch_text} onChange={(e) => setNewCampaign((v) => ({ ...v, pitch_text: e.target.value }))} placeholder="Hello, this is..." required />
                     </div>
                   ) : (
                     <div>
-                      <label className="mb-1 block text-sm font-medium text-slate-700">Pitch audio URL</label>
-                      <input className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" value={newCampaign.pitch_audio_url} onChange={(e) => setNewCampaign((v) => ({ ...v, pitch_audio_url: e.target.value }))} placeholder="https://..." required />
+                      <label className={labelCls}>Pitch audio URL</label>
+                      <input className={inputCls} value={newCampaign.pitch_audio_url} onChange={(e) => setNewCampaign((v) => ({ ...v, pitch_audio_url: e.target.value }))} placeholder="https://..." required />
                     </div>
                   )}
-                  <button disabled={loading} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-60">Create campaign</button>
+                  <button disabled={loading} className={primaryBtn}>Create campaign</button>
                 </form>
               </div>
 
               <div className="space-y-6">
-                <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-soft">
-                  <h2 className="text-base font-semibold">Contacts Upload</h2>
-                  <p className="mt-1 text-sm text-slate-500">Upload CSV/XLSX with Name and Phone columns. Numbers are normalized to +91 E.164 and deduped.</p>
-                  <form onSubmit={onUpload} className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+                <div className="rounded-[8px] border border-[#EAEAEA] bg-white p-5">
+                  <div className="mb-5">
+                    <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#171717]">Contacts Upload</h2>
+                    <p className="mt-1 text-[13px] text-[#666666]">Upload CSV/XLSX with Name and Phone columns. Numbers are normalized to +91 E.164 and deduped.</p>
+                  </div>
+                  <form onSubmit={onUpload} className="flex flex-col gap-3 sm:flex-row sm:items-end">
                     <div className="flex-1">
-                      <label className="mb-1 block text-sm font-medium text-slate-700">File (.csv / .xlsx)</label>
-                      <input type="file" accept=".csv,.xlsx" className="block w-full text-sm text-slate-700 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-100 file:px-3 file:py-2 file:text-sm file:font-medium hover:file:bg-slate-200" onChange={(e) => setUploadFile(e.target.files?.[0] || null)} />
+                      <label className={labelCls}>File (.csv / .xlsx)</label>
+                      <input type="file" accept=".csv,.xlsx" className="block w-full text-[13px] text-[#666666] file:mr-3 file:h-9 file:rounded-[6px] file:border file:border-[#EAEAEA] file:bg-white file:px-3 file:text-[13px] file:font-medium file:text-[#171717] hover:file:bg-[#F5F5F5]" onChange={(e) => setUploadFile(e.target.files?.[0] || null)} />
                     </div>
-                    <button disabled={loading || !selectedId} className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium hover:bg-slate-50 disabled:opacity-60"><Upload size={15} /> Upload</button>
+                    <button disabled={loading || !selectedId} className={secondaryBtn}><Upload size={14} /> Upload</button>
                   </form>
-                  <div className="mt-4 border-t border-slate-100 pt-4">
-                    <p className="text-sm font-medium text-slate-700">Add single contact</p>
-                    <form onSubmit={onAddContact} className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-3">
-                      <input className="rounded-lg border border-slate-300 px-3 py-2 text-sm" placeholder="Name (optional)" value={singleContact.name} onChange={(e) => setSingleContact((v) => ({ ...v, name: e.target.value }))} />
-                      <input className="rounded-lg border border-slate-300 px-3 py-2 text-sm" placeholder="Phone (+91...)" value={singleContact.phone} onChange={(e) => setSingleContact((v) => ({ ...v, phone: e.target.value }))} required />
-                      <button disabled={loading || !selectedId} className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium hover:bg-slate-50 disabled:opacity-60">Add contact</button>
+                  <div className="mt-5 border-t border-[#EAEAEA] pt-5">
+                    <p className="text-[13px] font-medium text-[#171717]">Add single contact</p>
+                    <form onSubmit={onAddContact} className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <input className={inputCls} placeholder="Name (optional)" value={singleContact.name} onChange={(e) => setSingleContact((v) => ({ ...v, name: e.target.value }))} />
+                      <input className={inputCls} placeholder="Phone (+91...)" value={singleContact.phone} onChange={(e) => setSingleContact((v) => ({ ...v, phone: e.target.value }))} required />
+                      <button disabled={loading || !selectedId} className={secondaryBtn}>Add contact</button>
                     </form>
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-soft">
+                <div className="rounded-[8px] border border-[#EAEAEA] bg-white p-5">
                   <div className="flex items-start justify-between gap-4">
                     <div>
-                      <h2 className="text-base font-semibold">Run Caller</h2>
-                      <p className="mt-1 text-sm text-slate-500">Marks campaign running and queues ready contacts (concurrency-controlled, retry cap respected).</p>
-                      {selectedCampaign && <p className="mt-2 text-xs text-slate-500">Selected: <span className="font-medium text-slate-700">#{selectedCampaign.id} {selectedCampaign.name}</span> · status <span className="font-medium">{selectedCampaign.status}</span></p>}
+                      <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#171717]">Run Caller</h2>
+                      <p className="mt-1 text-[13px] text-[#666666]">Marks campaign running and queues ready contacts (concurrency-controlled, retry cap respected).</p>
+                      {selectedCampaign && <p className="mt-3 text-[12px] text-[#666666]">Selected: <span className="font-medium text-[#171717]">#{selectedCampaign.id} {selectedCampaign.name}</span> <span className="text-[#888888]">·</span> status <span className="font-mono text-[12px] text-[#171717]">{selectedCampaign.status}</span></p>}
                     </div>
-                    <button onClick={onStart} disabled={loading || !selectedId} className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-60">
-                      <Play size={15} /> Run Caller
+                    <button onClick={onStart} disabled={loading || !selectedId} className={primaryBtn}>
+                      <Play size={14} /> Run Caller
                     </button>
                   </div>
-                  <p className="mt-3 rounded-lg border border-amber-100 bg-amber-50 px-3 py-2 text-xs text-amber-700">No EXOTEL key? The backend runs in safe stub mode and simulates call completion for demo/testing.</p>
+                  <div className="mt-4 rounded-[6px] border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2.5 text-[12px] text-[#92400E]">
+                    No EXOTEL key? The backend runs in safe stub mode and simulates call completion for demo/testing.
+                  </div>
                 </div>
               </div>
             </div>
@@ -330,39 +524,39 @@ export default function App() {
         )}
 
         {active === 'runs' && (
-          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-soft">
-            <div className="flex items-center justify-between">
+          <div className="rounded-[8px] border border-[#EAEAEA] bg-white">
+            <div className="flex items-center justify-between gap-4 border-b border-[#EAEAEA] px-5 py-4">
               <div>
-                <h2 className="text-base font-semibold">Recent Runs</h2>
-                <p className="mt-1 text-sm text-slate-500">Batch/run history for the selected campaign.</p>
+                <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#171717]">Recent Runs</h2>
+                <p className="mt-1 text-[13px] text-[#666666]">Batch/run history for the selected campaign.</p>
               </div>
-              <button onClick={() => refreshSelected()} className="text-sm text-blue-700 hover:underline">Refresh</button>
+              <button onClick={() => refreshSelected().catch((e) => setError(e.message))} className={secondaryBtn}><RefreshCw size={14} /> Refresh</button>
             </div>
-            <div className="mt-4 overflow-x-auto">
-              <table className="min-w-full text-sm">
+            <div className="overflow-x-auto">
+              <table className="min-w-full text-[13px]">
                 <thead>
-                  <tr className="border-b border-slate-200 text-left text-slate-500">
-                    <th className="py-2 pr-4 font-medium">Run</th>
-                    <th className="py-2 pr-4 font-medium">Status</th>
-                    <th className="py-2 pr-4 font-medium">Started</th>
-                    <th className="py-2 pr-4 font-medium">Last activity</th>
-                    <th className="py-2 pr-4 font-medium">Progress</th>
-                    <th className="py-2 pr-4 font-medium">Completion</th>
+                  <tr className="border-b border-[#EAEAEA] text-left text-[#666666]">
+                    <th className="px-5 py-3 font-medium">Run</th>
+                    <th className="px-5 py-3 font-medium">Status</th>
+                    <th className="px-5 py-3 font-medium">Started</th>
+                    <th className="px-5 py-3 font-medium">Last activity</th>
+                    <th className="px-5 py-3 font-medium">Progress</th>
+                    <th className="px-5 py-3 font-medium">Completion</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {runs.length === 0 && <tr><td colSpan={6} className="py-6 text-center text-slate-500">No runs yet. Select a campaign and click Run Caller.</td></tr>}
+                  {runs.length === 0 && <tr><td colSpan={6} className="px-5 py-10 text-center text-[13px] text-[#666666]">No runs yet. Select a campaign and click Run Caller.</td></tr>}
                   {runs.map((r) => (
-                    <tr key={r.run_id} className="border-b border-slate-100">
-                      <td className="py-3 pr-4 font-medium text-slate-800">{r.run_id}</td>
-                      <td className="py-3 pr-4"><Badge tone={r.status === 'completed' ? 'green' : r.status === 'running' ? 'blue' : r.status === 'paused' ? 'amber' : 'slate'}>{r.status}</Badge></td>
-                      <td className="py-3 pr-4 text-slate-600">{formatDate(r.started_at)}</td>
-                      <td className="py-3 pr-4 text-slate-600">{formatDate(r.last_activity_at)}</td>
-                      <td className="py-3 pr-4 text-slate-700">{r.completed + r.failed}/{r.total_contacts} done ({r.dialing} dialing, {r.ready} ready)</td>
-                      <td className="py-3 pr-4">
-                        <div className="flex items-center gap-2">
-                          <div className="h-2 w-28 rounded-full bg-slate-100"><div className="h-2 rounded-full bg-blue-600" style={{ width: `${Math.round((r.completion_ratio || 0) * 100)}%` }} /></div>
-                          <span className="text-slate-700">{Math.round((r.completion_ratio || 0) * 100)}%</span>
+                    <tr key={r.run_id} className="border-b border-[#F0F0F0] last:border-0 hover:bg-[#FAFAFA]">
+                      <td className="px-5 py-3 font-mono text-[12px] text-[#171717]">{r.run_id}</td>
+                      <td className="px-5 py-3"><Badge tone={r.status === 'completed' ? 'green' : r.status === 'running' ? 'blue' : r.status === 'paused' ? 'amber' : 'neutral'}>{r.status}</Badge></td>
+                      <td className="px-5 py-3 font-mono text-[12px] text-[#666666] tabular-nums">{formatDate(r.started_at)}</td>
+                      <td className="px-5 py-3 font-mono text-[12px] text-[#666666] tabular-nums">{formatDate(r.last_activity_at)}</td>
+                      <td className="px-5 py-3 font-mono text-[12px] text-[#171717] tabular-nums">{r.completed + r.failed}/{r.total_contacts} done <span className="text-[#888888]">({r.dialing} dialing, {r.ready} ready)</span></td>
+                      <td className="px-5 py-3">
+                        <div className="flex items-center gap-3">
+                          <div className="h-1.5 w-28 rounded-full bg-[#F0F0F0]"><div className="h-1.5 rounded-full bg-[#171717]" style={{ width: `${Math.round((r.completion_ratio || 0) * 100)}%` }} /></div>
+                          <span className="font-mono text-[12px] text-[#666666] tabular-nums">{Math.round((r.completion_ratio || 0) * 100)}%</span>
                         </div>
                       </td>
                     </tr>
@@ -376,108 +570,120 @@ export default function App() {
         {active === 'pipeline' && (
           <div className="space-y-4">
             <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
-              <StatCard label="Dialing" value={run?.dialing ?? 0} icon={Phone} tone="blue" />
-              <StatCard label="Playing pitch" value={run?.dialing ?? 0} icon={Play} tone="amber" />
-              <StatCard label="Listening" value={0} icon={Activity} tone="green" />
-              <StatCard label="Ready queue" value={run?.ready ?? s.ready ?? 0} icon={Clock3} tone="slate" />
-            </div>
-            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-soft">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 className="text-base font-semibold">Live Pipeline Monitor</h2>
-                  <p className="mt-1 text-sm text-slate-500">Phase 1 view derived from contact states (auto-refreshes every 5s while open).</p>
-                </div>
-                <Badge tone={selectedCampaign?.status === 'running' ? 'blue' : 'slate'}>{selectedCampaign?.status || 'no campaign'}</Badge>
+              <div className="rounded-[8px] border border-[#EAEAEA] bg-white p-4">
+                <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#666666]">Dialing</p>
+                <p className="mt-2 text-[24px] font-semibold font-mono tabular-nums text-[#171717]">{run?.dialing ?? 0}</p>
               </div>
-              <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
+              <div className="rounded-[8px] border border-[#EAEAEA] bg-white p-4">
+                <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#666666]">Playing pitch</p>
+                <p className="mt-2 text-[24px] font-semibold font-mono tabular-nums text-[#171717]">{run?.dialing ?? 0}</p>
+              </div>
+              <div className="rounded-[8px] border border-[#EAEAEA] bg-white p-4">
+                <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#666666]">Listening</p>
+                <p className="mt-2 text-[24px] font-semibold font-mono tabular-nums text-[#171717]">0</p>
+              </div>
+              <div className="rounded-[8px] border border-[#EAEAEA] bg-white p-4">
+                <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#666666]">Ready queue</p>
+                <p className="mt-2 text-[24px] font-semibold font-mono tabular-nums text-[#171717]">{run?.ready ?? s.ready ?? 0}</p>
+              </div>
+            </div>
+            <div className="rounded-[8px] border border-[#EAEAEA] bg-white">
+              <div className="flex items-center justify-between gap-4 border-b border-[#EAEAEA] px-5 py-4">
+                <div>
+                  <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#171717]">Live Pipeline Monitor</h2>
+                  <p className="mt-1 text-[13px] text-[#666666]">Phase 1 view derived from contact states (auto-refreshes every 5s while open).</p>
+                </div>
+                <Badge tone={selectedCampaign?.status === 'running' ? 'blue' : 'neutral'}>{selectedCampaign?.status || 'no campaign'}</Badge>
+              </div>
+              <div className="grid grid-cols-1 gap-4 p-5 md:grid-cols-3">
                 {[
-                  { title: 'Dialing', desc: 'Contacts currently being dialed / awaiting provider callback.', count: run?.dialing ?? 0, color: 'border-blue-200 bg-blue-50/50' },
-                  { title: 'Playing Pitch', desc: 'Placeholder stage (real-time state requires telephony media events).', count: run?.dialing ?? 0, color: 'border-amber-200 bg-amber-50/50' },
-                  { title: 'Listening', desc: 'Placeholder stage (STT stream hook to be wired in next phase).', count: 0, color: 'border-emerald-200 bg-emerald-50/50' },
+                  { title: 'Dialing', desc: 'Contacts currently being dialed / awaiting provider callback.', count: run?.dialing ?? 0 },
+                  { title: 'Playing Pitch', desc: 'Placeholder stage (real-time state requires telephony media events).', count: run?.dialing ?? 0 },
+                  { title: 'Listening', desc: 'Placeholder stage (STT stream hook to be wired in next phase).', count: 0 },
                 ].map((col) => (
-                  <div key={col.title} className={`rounded-lg border p-4 ${col.color}`}>
+                  <div key={col.title} className="rounded-[8px] border border-[#EAEAEA] bg-[#FAFAFA] p-4">
                     <div className="flex items-center justify-between">
-                      <h3 className="font-medium text-slate-800">{col.title}</h3>
-                      <span className="text-lg font-semibold text-slate-900">{col.count}</span>
+                      <h3 className="text-[13px] font-medium text-[#171717]">{col.title}</h3>
+                      <span className="font-mono text-[18px] font-semibold text-[#171717] tabular-nums">{col.count}</span>
                     </div>
-                    <p className="mt-2 text-sm text-slate-600">{col.desc}</p>
+                    <p className="mt-2 text-[13px] leading-relaxed text-[#666666]">{col.desc}</p>
                   </div>
                 ))}
               </div>
-              <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
-                <span className="font-medium">Concurrency note:</span> The in-process runner uses a small concurrency cap (default 2) and respects <code>max_retries</code>. Move to Redis/BullMQ for production-grade worker concurrency.
+              <div className="border-t border-[#EAEAEA] px-5 py-4 text-[13px] text-[#666666]">
+                <span className="font-medium text-[#171717]">Concurrency note:</span> The in-process runner uses a small concurrency cap (default 2) and respects <code className="rounded bg-[#F5F5F5] px-1.5 py-0.5 font-mono text-[12px] text-[#171717]">max_retries</code>. Move to Redis/BullMQ for production-grade worker concurrency.
               </div>
             </div>
           </div>
         )}
 
         {active === 'leads' && (
-          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-soft">
-            <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+          <div className="rounded-[8px] border border-[#EAEAEA] bg-white">
+            <div className="flex flex-col gap-3 border-b border-[#EAEAEA] px-5 py-4 md:flex-row md:items-center md:justify-between">
               <div>
-                <h2 className="text-base font-semibold">Leads & Reporting</h2>
-                <p className="mt-1 text-sm text-slate-500">Classified contacts with recording, transcript, and export.</p>
+                <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#171717]">Leads & Reporting</h2>
+                <p className="mt-1 text-[13px] text-[#666666]">Classified contacts with recording, transcript, and export.</p>
               </div>
               <div className="flex items-center gap-2">
-                <button onClick={exportLeadsCsv} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm hover:bg-slate-50"><Download size={14} /> Export CSV</button>
-                <button onClick={() => refreshLeads()} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm hover:bg-slate-50"><RefreshCw size={14} /> Refresh</button>
+                <button onClick={exportLeadsCsv} className={secondaryBtn}><Download size={14} /> Export CSV</button>
+                <button onClick={() => refreshLeads().catch((e) => setError(e.message))} className={secondaryBtn}><RefreshCw size={14} /> Refresh</button>
               </div>
             </div>
-            <div className="mt-4 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+            <div className="flex flex-col gap-3 border-b border-[#EAEAEA] px-5 py-4 md:flex-row md:items-center md:justify-between">
               <div className="flex flex-wrap gap-2">
-                {[{ key: 'yes', label: 'Interested (Yes)' }, { key: 'uncertain', label: 'Uncertain' }, { key: 'no', label: 'Not interested' }, { key: 'all', label: 'All classified' }].map((t) => (
-                  <button key={t.key} onClick={() => setLeadFilter(t.key)} className={`rounded-lg px-3 py-2 text-sm font-medium ${leadFilter === t.key ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}>{t.label}</button>
+                {[{ key: 'yes', label: 'Interested' }, { key: 'uncertain', label: 'Uncertain' }, { key: 'no', label: 'Not interested' }, { key: 'all', label: 'All classified' }].map((t) => (
+                  <button key={t.key} onClick={() => setLeadFilter(t.key)} className={`h-8 rounded-[6px] px-3 text-[13px] font-medium transition-colors ${leadFilter === t.key ? 'bg-[#171717] text-white' : 'border border-[#EAEAEA] bg-white text-[#666666] hover:bg-[#F5F5F5] hover:text-[#171717]'}`}>{t.label}</button>
                 ))}
               </div>
               <div className="relative w-full md:w-80">
-                <Search size={15} className="absolute left-3 top-2.5 text-slate-400" />
-                <input className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm" placeholder="Search name / phone / transcript" value={leadSearch} onChange={(e) => setLeadSearch(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && refreshLeads()} />
+                <Search size={14} className="absolute left-3 top-2.5 text-[#888888]" />
+                <input className="h-9 w-full rounded-[6px] border border-[#EAEAEA] bg-white py-2 pl-9 pr-3 text-sm text-[#171717] placeholder:text-[#888888] outline-none transition-colors focus:border-[#171717]" placeholder="Search name / phone / transcript" value={leadSearch} onChange={(e) => setLeadSearch(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && refreshLeads().catch((err) => setError(err.message))} />
               </div>
             </div>
-            <div className="mt-4 overflow-x-auto">
-              <table className="min-w-full text-sm">
+            <div className="overflow-x-auto">
+              <table className="min-w-full text-[13px]">
                 <thead>
-                  <tr className="border-b border-slate-200 text-left text-slate-500">
-                    <th className="py-2 pr-3 font-medium"></th>
-                    <th className="py-2 pr-4 font-medium">Name</th>
-                    <th className="py-2 pr-4 font-medium">Phone</th>
-                    <th className="py-2 pr-4 font-medium">Interest</th>
-                    <th className="py-2 pr-4 font-medium">Call</th>
-                    <th className="py-2 pr-4 font-medium">Duration</th>
-                    <th className="py-2 pr-4 font-medium">Last call</th>
+                  <tr className="border-b border-[#EAEAEA] text-left text-[#666666]">
+                    <th className="px-4 py-3 font-medium w-10"></th>
+                    <th className="px-4 py-3 font-medium">Name</th>
+                    <th className="px-4 py-3 font-medium">Phone</th>
+                    <th className="px-4 py-3 font-medium">Interest</th>
+                    <th className="px-4 py-3 font-medium">Call</th>
+                    <th className="px-4 py-3 font-medium">Duration</th>
+                    <th className="px-4 py-3 font-medium">Last call</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {leads.length === 0 && <tr><td colSpan={7} className="py-8 text-center text-slate-500">No leads found for this filter.</td></tr>}
+                  {leads.length === 0 && <tr><td colSpan={7} className="px-5 py-10 text-center text-[13px] text-[#666666]">No leads found for this filter.</td></tr>}
                   {leads.map((l) => {
                     const open = expandedLead === l.contact_id;
                     return (
                       <React.Fragment key={`${l.contact_id}-${l.call_log_id || 'none'}`}>
-                        <tr className="border-b border-slate-100 hover:bg-slate-50/60">
-                          <td className="py-3 pr-2">
-                            <button onClick={() => setExpandedLead(open ? null : l.contact_id)} className="rounded p-1 hover:bg-slate-100">{open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}</button>
+                        <tr className="border-b border-[#F0F0F0] hover:bg-[#FAFAFA]">
+                          <td className="px-4 py-3">
+                            <button onClick={() => setExpandedLead(open ? null : l.contact_id)} className="rounded-[4px] p-1 text-[#666666] hover:bg-[#F5F5F5] hover:text-[#171717]">{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</button>
                           </td>
-                          <td className="py-3 pr-4 font-medium text-slate-800">{l.name || '-'}</td>
-                          <td className="py-3 pr-4 text-slate-700">{l.phone_e164}</td>
-                          <td className="py-3 pr-4"><Badge tone={l.interest_status === 'yes' ? 'green' : l.interest_status === 'no' ? 'red' : 'amber'}>{l.interest_status}</Badge></td>
-                          <td className="py-3 pr-4 text-slate-600">{l.call_status}</td>
-                          <td className="py-3 pr-4 text-slate-600">{l.duration_sec ?? 0}s</td>
-                          <td className="py-3 pr-4 text-slate-600">{formatDate(l.last_call_at || l.updated_at)}</td>
+                          <td className="px-4 py-3 font-medium text-[#171717]">{l.name || '-'}</td>
+                          <td className="px-4 py-3 font-mono text-[12px] text-[#171717] tabular-nums">{l.phone_e164}</td>
+                          <td className="px-4 py-3"><Badge tone={interestTone(l.interest_status)}>{interestLabel(l.interest_status)}</Badge></td>
+                          <td className="px-4 py-3"><Badge tone={callStatusTone(l.call_status)}>{l.call_status}</Badge></td>
+                          <td className="px-4 py-3 font-mono text-[12px] text-[#666666] tabular-nums">{l.duration_sec ?? 0}s</td>
+                          <td className="px-4 py-3 font-mono text-[12px] text-[#666666] tabular-nums">{formatDate(l.last_call_at || l.updated_at)}</td>
                         </tr>
                         {open && (
-                          <tr className="border-b border-slate-100 bg-slate-50/50">
+                          <tr className="border-b border-[#F0F0F0] bg-[#FAFAFA]">
                             <td></td>
-                            <td colSpan={6} className="py-3 pr-4">
-                              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                            <td colSpan={6} className="px-4 py-4">
+                              <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
                                 <div>
-                                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Recording</p>
-                                  {l.recording_url ? <audio controls className="mt-2 w-full" src={l.recording_url} /> : <p className="mt-2 text-sm text-slate-500">No recording URL.</p>}
-                                  <p className="mt-2 break-all text-xs text-slate-500">Provider SID: {l.provider_call_sid || '-'}</p>
+                                  <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#666666]">Recording</p>
+                                  {l.recording_url ? <audio controls className="mt-2 w-full" src={l.recording_url} /> : <p className="mt-2 text-[13px] text-[#888888]">No recording URL.</p>}
+                                  <p className="mt-2 break-all font-mono text-[11px] text-[#888888]">Provider SID: <span className="text-[#666666]">{l.provider_call_sid || '-'}</span></p>
                                 </div>
                                 <div>
-                                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Transcript</p>
-                                  <p className="mt-2 whitespace-pre-wrap rounded-lg border border-slate-200 bg-white p-3 text-sm text-slate-700">{l.transcript || 'No transcript available.'}</p>
-                                  <p className="mt-2 text-xs text-slate-500"><span className="font-medium">Reason:</span> {l.classification_reason || '-'}</p>
+                                  <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#666666]">Transcript</p>
+                                  <p className="mt-2 whitespace-pre-wrap rounded-[6px] border border-[#EAEAEA] bg-white p-3 text-[13px] leading-relaxed text-[#171717]">{l.transcript || 'No transcript available.'}</p>
+                                  <p className="mt-2 text-[12px] text-[#666666]"><span className="font-medium text-[#171717]">Reason:</span> {l.classification_reason || '-'}</p>
                                 </div>
                               </div>
                             </td>
@@ -493,32 +699,32 @@ export default function App() {
         )}
 
         {active === 'orphans' && (
-          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-soft">
-            <div className="flex items-center justify-between">
+          <div className="rounded-[8px] border border-[#EAEAEA] bg-white">
+            <div className="flex items-center justify-between gap-4 border-b border-[#EAEAEA] px-5 py-4">
               <div>
-                <h2 className="text-base font-semibold">Orphan Webhooks</h2>
-                <p className="mt-1 text-sm text-slate-500">Unmatched provider_call_sid events for diagnosis (auto-captured by webhook handlers).</p>
+                <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#171717]">Orphan Webhooks</h2>
+                <p className="mt-1 text-[13px] text-[#666666]">Unmatched provider_call_sid events for diagnosis (auto-captured by webhook handlers).</p>
               </div>
-              <button onClick={() => refreshOrphans()} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm hover:bg-slate-50"><RefreshCw size={14} /> Refresh</button>
+              <button onClick={() => refreshOrphans().catch((e) => setError(e.message))} className={secondaryBtn}><RefreshCw size={14} /> Refresh</button>
             </div>
-            <div className="mt-4 overflow-x-auto">
-              <table className="min-w-full text-sm">
+            <div className="overflow-x-auto">
+              <table className="min-w-full text-[13px]">
                 <thead>
-                  <tr className="border-b border-slate-200 text-left text-slate-500">
-                    <th className="py-2 pr-4 font-medium">Received</th>
-                    <th className="py-2 pr-4 font-medium">Event</th>
-                    <th className="py-2 pr-4 font-medium">Provider Call SID</th>
-                    <th className="py-2 pr-4 font-medium">Payload</th>
+                  <tr className="border-b border-[#EAEAEA] text-left text-[#666666]">
+                    <th className="px-5 py-3 font-medium">Received</th>
+                    <th className="px-5 py-3 font-medium">Event</th>
+                    <th className="px-5 py-3 font-medium">Provider Call SID</th>
+                    <th className="px-5 py-3 font-medium">Payload</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {orphans.length === 0 && <tr><td colSpan={4} className="py-8 text-center text-slate-500">No orphan webhooks logged.</td></tr>}
+                  {orphans.length === 0 && <tr><td colSpan={4} className="px-5 py-10 text-center text-[13px] text-[#666666]">No orphan webhooks logged.</td></tr>}
                   {orphans.map((o) => (
-                    <tr key={o.id} className="border-b border-slate-100 align-top">
-                      <td className="whitespace-nowrap py-3 pr-4 text-slate-600">{formatDate(o.received_at)}</td>
-                      <td className="py-3 pr-4"><Badge tone="amber">{o.event_type || 'unknown'}</Badge></td>
-                      <td className="py-3 pr-4 font-mono text-xs text-slate-700">{o.provider_call_sid || '-'}</td>
-                      <td className="py-3 pr-4"><pre className="max-w-2xl overflow-auto rounded bg-slate-50 p-2 text-xs text-slate-700">{JSON.stringify(o.payload, null, 2)}</pre></td>
+                    <tr key={o.id} className="border-b border-[#F0F0F0] align-top last:border-0">
+                      <td className="whitespace-nowrap px-5 py-3 font-mono text-[12px] text-[#666666] tabular-nums">{formatDate(o.received_at)}</td>
+                      <td className="px-5 py-3"><Badge tone="amber">{o.event_type || 'unknown'}</Badge></td>
+                      <td className="px-5 py-3 font-mono text-[12px] text-[#171717]">{o.provider_call_sid || '-'}</td>
+                      <td className="px-5 py-3"><pre className="max-w-2xl overflow-auto rounded-[6px] border border-[#EAEAEA] bg-[#FAFAFA] p-3 font-mono text-[11px] leading-relaxed text-[#666666]">{JSON.stringify(o.payload, null, 2)}</pre></td>
                     </tr>
                   ))}
                 </tbody>
