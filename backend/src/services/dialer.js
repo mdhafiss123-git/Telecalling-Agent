@@ -3,21 +3,102 @@
 const runningCampaigns = new Set();
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-async function placeCallStub(contact) {
-  await sleep(150);
-  if (!process.env.EXOTEL_API_KEY) {
+function normalizePhone(raw) {
+  const digits = String(raw || '').replace(/[^\d+]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('+')) return digits;
+  if (digits.length === 10) return `0${digits}`;
+  return digits;
+}
+
+function getExotelBaseHost() {
+  const raw = (process.env.EXOTEL_SUBDOMAIN || 'api.exotel.com').trim();
+  return raw.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+}
+
+function hasExotelConfig() {
+  return Boolean(
+    process.env.EXOTEL_SID &&
+    process.env.EXOTEL_API_KEY &&
+    process.env.EXOTEL_API_TOKEN &&
+    (process.env.EXOTEL_PHONE_NUMBER || process.env.EXOTEL_EXOPHONE)
+  );
+}
+
+async function placeExotelCall(contact, campaign) {
+  const sid = process.env.EXOTEL_SID.trim();
+  const apiKey = process.env.EXOTEL_API_KEY.trim();
+  const apiToken = process.env.EXOTEL_API_TOKEN.trim();
+  const callerId = (process.env.EXOTEL_PHONE_NUMBER || process.env.EXOTEL_EXOPHONE).trim();
+  const host = getExotelBaseHost();
+  const toPhone = normalizePhone(contact.phone || contact.phone_number);
+
+  if (!toPhone) {
+    throw new Error('Contact phone number missing/invalid');
+  }
+
+  const publicBase = (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+  const statusCallbackUrl = publicBase
+    ? `${publicBase}/api/webhooks/exotel/status`
+    : '';
+
+  const flowUrl = (process.env.EXOTEL_FLOW_URL || '').trim()
+    || `http://my.exotel.com/${sid}/exoml/start_voice/${process.env.EXOTEL_APP_ID || ''}`;
+
+  const endpoint = `https://${host}/v1/Accounts/${encodeURIComponent(sid)}/Calls/connect.json`;
+  const authHeader = 'Basic ' + Buffer.from(`${apiKey}:${apiToken}`).toString('base64');
+
+  const params = new URLSearchParams();
+  params.set('From', toPhone);
+  params.set('CallerId', callerId);
+  if (process.env.EXOTEL_FLOW_URL || process.env.EXOTEL_APP_ID) {
+    params.set('Url', flowUrl);
+  }
+  params.set('CustomField', JSON.stringify({ contact_id: contact.id, campaign_id: campaign.id }));
+  if (statusCallbackUrl) {
+    params.set('StatusCallback', statusCallbackUrl);
+    params.append('StatusCallbackEvents[0]', 'terminal');
+  }
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: authHeader,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: params.toString(),
+  });
+
+  const text = await res.text();
+  let data = {};
+  try { data = JSON.parse(text); } catch { data = { raw: text }; }
+
+  if (!res.ok) {
+    const msg = data?.RestException?.Message || data?.message || text || `HTTP ${res.status}`;
+    throw new Error(`Exotel API error (${res.status}): ${msg}`);
+  }
+
+  const callObj = data?.Call || data;
+  const providerCallSid = callObj?.Sid || callObj?.CallSid || `exotel_${Date.now()}_${contact.id}`;
+  const status = String(callObj?.Status || 'queued').toLowerCase();
+
+  return {
+    providerCallSid,
+    status,
+    note: `Exotel call placed (${status})`,
+  };
+}
+
+async function placeCallStub(contact, campaign) {
+  if (!hasExotelConfig()) {
+    await sleep(150);
     return {
       providerCallSid: `stub_${Date.now()}_${contact.id}`,
       status: 'stub-queued',
-      note: 'EXOTEL_API_KEY not set; simulated call placement.',
+      note: 'Exotel env vars not fully set; simulated call placement.',
     };
   }
-  // TODO: Integrate Exotel outbound call API here.
-  return {
-    providerCallSid: `exotel_pending_${Date.now()}_${contact.id}`,
-    status: 'queued',
-    note: 'Exotel integration placeholder (API key present but call not implemented).',
-  };
+  return placeExotelCall(contact, campaign);
 }
 
 async function processContact(contact, campaign) {
@@ -31,14 +112,13 @@ async function processContact(contact, campaign) {
       [contact.id, clientSid, 'dialing']
     );
 
-    const result = await placeCallStub(contact);
+    const result = await placeCallStub(contact, campaign);
     await query(
       'UPDATE call_logs SET provider_call_sid=$1, status=$2 WHERE contact_id=$3 AND provider_call_sid=$4',
       [result.providerCallSid, result.status, contact.id, clientSid]
     );
 
-    // Stub mode: mark completed/uncertain so the demo works without telephony callbacks.
-    if (!process.env.EXOTEL_API_KEY) {
+    if (!hasExotelConfig()) {
       await query(
         "UPDATE contacts SET call_status='completed', interest_status='uncertain', updated_at=NOW(), last_error=$2 WHERE id=$1",
         [contact.id, result.note]

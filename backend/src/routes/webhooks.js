@@ -151,6 +151,45 @@ router.post('/telephony/transcript', async (req, res, next) => {
   }
 });
 
+router.all('/exotel/status', async (req, res, next) => {
+  try {
+    const src = { ...(req.query || {}), ...(req.body || {}) };
+    const sid = String(src.CallSid || src.Sid || src.provider_call_sid || '').trim();
+    if (!sid) {
+      return res.status(400).json({ error: 'Missing CallSid in Exotel callback' });
+    }
+
+    let contactId = src.contact_id ? Number(src.contact_id) : null;
+    if (!contactId && src.CustomField) {
+      try {
+        const parsed = typeof src.CustomField === 'string' ? JSON.parse(src.CustomField) : src.CustomField;
+        if (parsed?.contact_id) contactId = Number(parsed.contact_id);
+      } catch {
+        // ignore malformed CustomField
+      }
+    }
+
+    const durationSec = Number(src.ConversationDuration ?? src.Duration ?? src.duration_sec ?? 0) || 0;
+    const recordingUrl = src.RecordingUrl || src.recording_url || null;
+    const status = String(src.Status || src.CallStatus || src.status || 'completed').toLowerCase();
+
+    req.body = {
+      provider_call_sid: sid,
+      status,
+      duration_sec: Math.max(0, Math.round(durationSec)),
+      recording_url: recordingUrl,
+      contact_id: Number.isFinite(contactId) ? contactId : null,
+      error: src.Error || src.error || null,
+    };
+
+    req.url = '/telephony/status';
+    req.method = 'POST';
+    return router.handle(req, res, next);
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/orphans', async (req, res, next) => {
   try {
     const limit = Math.min(Number(req.query.limit) || 100, 500);
