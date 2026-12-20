@@ -1,5 +1,7 @@
 ﻿import { query } from '../db/pool.js';
 
+const runningCampaigns = new Set();
+
 const EXOTEL_SID = process.env.EXOTEL_SID || '';
 const EXOTEL_API_KEY = process.env.EXOTEL_API_KEY || '';
 const EXOTEL_API_TOKEN = process.env.EXOTEL_API_TOKEN || '';
@@ -8,6 +10,10 @@ const EXOTEL_PHONE_NUMBER = process.env.EXOTEL_PHONE_NUMBER || process.env.EXOPH
 const EXOTEL_CALLER_ID = process.env.EXOTEL_CALLER_ID || EXOTEL_PHONE_NUMBER;
 const EXOTEL_APP_ID = process.env.EXOTEL_APP_ID || '';
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function normalizePhone(raw) {
   if (!raw) return null;
@@ -154,4 +160,75 @@ export async function processContact({ contact, campaign, runId = null }) {
     toPhone,
     status,
   };
+}
+
+export async function startCampaignRun(campaignId, { concurrency = 2 } = {}) {
+  const campaignKey = String(campaignId);
+  if (runningCampaigns.has(campaignKey)) {
+    return { started: false, reason: 'Campaign is already running in this process.' };
+  }
+
+  runningCampaigns.add(campaignKey);
+  const batchSize = Math.max(1, Math.floor(Number(concurrency) || 2));
+
+  (async () => {
+    try {
+      const campaignResult = await query('SELECT * FROM campaigns WHERE id=$1', [campaignId]);
+      const campaign = campaignResult.rows[0];
+      if (!campaign) return;
+
+      const maxRetries = Number(campaign.max_retries ?? 1);
+      while (true) {
+        const current = await query('SELECT status FROM campaigns WHERE id=$1', [campaignId]);
+        if (current.rows[0]?.status !== 'running') break;
+
+        const batch = await query(
+          `SELECT * FROM contacts
+           WHERE campaign_id=$1 AND call_status='ready' AND attempts <= $2
+           ORDER BY id ASC
+           LIMIT $3`,
+          [campaignId, maxRetries, batchSize]
+        );
+
+        if (batch.rows.length === 0) {
+          const dialing = await query(
+            "SELECT COUNT(*)::int AS count FROM contacts WHERE campaign_id=$1 AND call_status='dialing'",
+            [campaignId]
+          );
+          if ((dialing.rows[0]?.count || 0) === 0) {
+            await query("UPDATE campaigns SET status='completed' WHERE id=$1 AND status='running'", [campaignId]);
+            break;
+          }
+          await sleep(1000);
+          continue;
+        }
+
+        await Promise.all(batch.rows.map(async (contact) => {
+          try {
+            await processContact({ contact, campaign });
+          } catch (err) {
+            console.error('processContact error', { contactId: contact.id, err: err.message });
+            const attemptsResult = await query('SELECT attempts FROM contacts WHERE id=$1', [contact.id]);
+            const attempts = attemptsResult.rows[0]?.attempts ?? 1;
+            const finalStatus = attempts >= maxRetries + 1 ? 'failed' : 'ready';
+            await query(
+              'UPDATE contacts SET call_status=$2, last_error=$3, updated_at=NOW() WHERE id=$1',
+              [contact.id, finalStatus, String(err.message || err).slice(0, 1000)]
+            );
+          }
+        }));
+        await sleep(200);
+      }
+    } catch (err) {
+      console.error('Campaign runner error', { campaignId, err });
+    } finally {
+      runningCampaigns.delete(campaignKey);
+    }
+  })();
+
+  return { started: true };
+}
+
+export function isCampaignRunningLocally(campaignId) {
+  return runningCampaigns.has(String(campaignId));
 }
