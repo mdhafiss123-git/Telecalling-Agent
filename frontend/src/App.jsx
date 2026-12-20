@@ -4,9 +4,11 @@ import {
   Search, Download, RefreshCw, CheckCircle2, XCircle, Clock3, ChevronDown, ChevronRight
 } from 'lucide-react';
 
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+
 const API = {
   async json(url, opts = {}) {
-    const res = await fetch(url, {
+    const res = await fetch(`${API_BASE}${url}`, {
       headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
       ...opts,
     });
@@ -15,7 +17,7 @@ const API = {
     return data;
   },
   async form(url, formData) {
-    const res = await fetch(url, { method: 'POST', body: formData });
+    const res = await fetch(`${API_BASE}${url}`, { method: 'POST', body: formData });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
     return data;
