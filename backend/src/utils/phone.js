@@ -7,26 +7,20 @@ export function normalizeIndianPhone(input) {
   const raw = String(input).trim();
   if (!raw) return null;
 
-  // Keep leading + for detection, strip other non-digits
-  const hasPlus = raw.startsWith('+');
   let digits = raw.replace(/\D/g, '');
 
-  // Handle common Indian formats
-  if (digits.length === 12 && digits.startsWith('91')) {
+  if (digits.startsWith('0091')) {
+    digits = digits.slice(4);
+  } else if (digits.length === 12 && digits.startsWith('91')) {
     digits = digits.slice(2);
   } else if (digits.length === 11 && digits.startsWith('0')) {
     digits = digits.slice(1);
   }
 
-  // If it was +91XXXXXXXXXX, digits is 91XXXXXXXXXX here
-  if (hasPlus && digits.length === 12 && digits.startsWith('91')) {
-    digits = digits.slice(2);
-  }
-
   if (digits.length !== 10) return null;
   if (!/^[6-9]\d{9}$/.test(digits)) return null;
 
-  return +91;
+  return `+91${digits}`;
 }
 
 export function isValidE164Indian(phone) {
