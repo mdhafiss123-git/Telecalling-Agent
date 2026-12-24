@@ -14,13 +14,13 @@ const API = {
       ...opts,
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+    if (!res.ok) throw new Error([data.error, ...(Array.isArray(data.details) ? data.details : [])].filter(Boolean).join(': ') || `Request failed (${res.status})`);
     return data;
   },
   async form(url, formData) {
     const res = await fetch(`${API_BASE}${url}`, { method: 'POST', body: formData });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+    if (!res.ok) throw new Error([data.error, ...(Array.isArray(data.details) ? data.details : [])].filter(Boolean).join(': ') || `Request failed (${res.status})`);
     return data;
   },
   getCampaigns: () => API.json('/api/campaigns'),
@@ -293,7 +293,7 @@ export default function App() {
     setLoading(true); setError(null); setNotice(null);
     try {
       const data = await API.startCampaign(selectedId);
-      setNotice(`Run started for campaign #${selectedId}. ${data.note || ''}`);
+      setNotice(data.message || `Campaign #${selectedId} was accepted; provider outcomes are pending.`);
       await refreshSelected();
       setActive('pipeline');
     } catch (err) { setError(err.message); } finally { setLoading(false); }
@@ -515,7 +515,7 @@ export default function App() {
                     </button>
                   </div>
                   <div className="mt-4 rounded-[6px] border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2.5 text-[12px] text-[#92400E]">
-                    No EXOTEL key? The backend runs in safe stub mode and simulates call completion for demo/testing.
+                    Real calls require complete Exotel credentials, an assigned virtual number, a configured flow, and an authenticated callback URL. Simulation requires EXOTEL_DEV_MODE=true and NODE_ENV=development.
                   </div>
                 </div>
               </div>
@@ -552,7 +552,7 @@ export default function App() {
                       <td className="px-5 py-3"><Badge tone={r.status === 'completed' ? 'green' : r.status === 'running' ? 'blue' : r.status === 'paused' ? 'amber' : 'neutral'}>{r.status}</Badge></td>
                       <td className="px-5 py-3 font-mono text-[12px] text-[#666666] tabular-nums">{formatDate(r.started_at)}</td>
                       <td className="px-5 py-3 font-mono text-[12px] text-[#666666] tabular-nums">{formatDate(r.last_activity_at)}</td>
-                      <td className="px-5 py-3 font-mono text-[12px] text-[#171717] tabular-nums">{r.completed + r.failed}/{r.total_contacts} done <span className="text-[#888888]">({r.dialing} dialing, {r.ready} ready)</span></td>
+                      <td className="px-5 py-3 font-mono text-[12px] text-[#171717] tabular-nums">{r.completed + r.failed}/{r.total_contacts} done <span className="text-[#888888]">({r.initiated || 0} initiated, {r.dialing} active, {r.queued ?? r.ready} queued)</span></td>
                       <td className="px-5 py-3">
                         <div className="flex items-center gap-3">
                           <div className="h-1.5 w-28 rounded-full bg-[#F0F0F0]"><div className="h-1.5 rounded-full bg-[#171717]" style={{ width: `${Math.round((r.completion_ratio || 0) * 100)}%` }} /></div>

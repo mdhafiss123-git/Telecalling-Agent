@@ -1,0 +1,2 @@
+ALTER TABLE orphan_webhooks
+  ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ;

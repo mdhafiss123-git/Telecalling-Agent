@@ -49,8 +49,11 @@ CREATE TABLE IF NOT EXISTS orphan_webhooks (
   provider_call_sid TEXT,
   event_type TEXT,
   payload JSONB NOT NULL,
-  received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  processed_at TIMESTAMPTZ
 );
+
+ALTER TABLE orphan_webhooks ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ;
 
 CREATE INDEX IF NOT EXISTS idx_contacts_campaign_status ON contacts (campaign_id, call_status, interest_status);
 CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts (phone_e164);

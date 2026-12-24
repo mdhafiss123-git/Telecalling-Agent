@@ -1,73 +1,65 @@
-﻿import express from 'express';
+import crypto from 'node:crypto';
+import express from 'express';
+import multer from 'multer';
 import { z } from 'zod';
 import { query } from '../db/pool.js';
 import { classifyIntent, mapIntentToInterest } from '../services/classifier.js';
+import { processStatusUpdate } from '../services/webhook-status.js';
 
 const router = express.Router();
+const parseMultipartWebhook = multer({
+  storage: multer.memoryStorage(),
+  limits: { fieldSize: 64 * 1024, fields: 20 },
+}).none();
+
+function suppliedWebhookToken(req) {
+  const authorization = String(req.get('authorization') || '');
+  const bearer = authorization.match(/^Bearer\s+(.+)$/i)?.[1];
+  return String(req.query.token || req.get('x-webhook-token') || bearer || '');
+}
+
+function requireWebhookToken(req, res, next) {
+  const expected = String(process.env.EXOTEL_WEBHOOK_TOKEN || '');
+  const supplied = suppliedWebhookToken(req);
+  if (expected.length < 32) {
+    return res.status(503).json({ error: 'Webhook authentication is not configured' });
+  }
+
+  const expectedBuffer = Buffer.from(expected);
+  const suppliedBuffer = Buffer.from(supplied);
+  if (
+    expectedBuffer.length !== suppliedBuffer.length ||
+    !crypto.timingSafeEqual(expectedBuffer, suppliedBuffer)
+  ) {
+    return res.status(401).json({ error: 'Unauthorized webhook request' });
+  }
+  next();
+}
 
 const statusSchema = z.object({
   provider_call_sid: z.string().trim().min(1),
-  status: z.string().trim().min(1).optional().default('unknown'),
-  duration_sec: z.coerce.number().int().min(0).optional().default(0),
-  recording_url: z.string().trim().url().optional().nullable(),
-  contact_id: z.coerce.number().int().optional().nullable(),
-  error: z.string().optional().nullable(),
+  status: z.string().trim().optional().default('unknown'),
+  duration_sec: z.coerce.number().finite().min(0).optional().default(0),
+  recording_url: z.string().trim().url().max(2000).optional().nullable(),
+  contact_id: z.coerce.number().int().positive().optional().nullable(),
+  attempt_number: z.coerce.number().int().positive().optional().nullable(),
+  error: z.string().max(1000).optional().nullable(),
 });
 
-router.post('/telephony/status', async (req, res, next) => {
+router.post('/telephony/status', requireWebhookToken, async (req, res, next) => {
   try {
     const body = statusSchema.parse(req.body ?? {});
-    const sid = body.provider_call_sid;
-
-    const existing = await query('SELECT id, contact_id FROM call_logs WHERE provider_call_sid=$1 LIMIT 1', [sid]);
-    if (existing.rowCount === 0) {
-      if (body.contact_id) {
-        await query(
-          `INSERT INTO call_logs (contact_id, provider_call_sid, status, duration_sec, recording_url)
-           VALUES ($1,$2,$3,$4,$5)
-           ON CONFLICT (provider_call_sid) DO UPDATE
-           SET status=EXCLUDED.status,
-               duration_sec=EXCLUDED.duration_sec,
-               recording_url=COALESCE(EXCLUDED.recording_url, call_logs.recording_url)`,
-          [body.contact_id, sid, body.status, body.duration_sec ?? 0, body.recording_url ?? null]
-        );
-      } else {
-        await query(
-          'INSERT INTO orphan_webhooks (provider_call_sid, event_type, payload) VALUES ($1,$2,$3)',
-          [sid, 'status', req.body ?? {}]
-        );
-        return res.status(202).json({ ok: true, orphaned: true, reason: 'No matching call_log/contact for provider_call_sid' });
-      }
-    } else {
-      await query(
-        `UPDATE call_logs
-         SET status=$2,
-             duration_sec=GREATEST(duration_sec, $3::int),
-             recording_url=COALESCE($4, recording_url)
-         WHERE provider_call_sid=$1`,
-        [sid, body.status, body.duration_sec ?? 0, body.recording_url ?? null]
-      );
-    }
-
-    const statusLower = String(body.status).toLowerCase();
-    const contactRes = await query('SELECT contact_id FROM call_logs WHERE provider_call_sid=$1 LIMIT 1', [sid]);
-    const contactId = contactRes.rows[0]?.contact_id;
-    if (contactId) {
-      let callStatus = null;
-      if (['completed', 'complete', 'answered', 'hangup', 'no-answer', 'busy', 'failed'].some((s) => statusLower.includes(s))) {
-        callStatus = (statusLower.includes('busy') || statusLower === 'failed' || statusLower.includes('no-answer')) ? 'failed' : 'completed';
-      } else if (['in-progress', 'ringing', 'dialing', 'queued', 'initiated'].some((s) => statusLower.includes(s))) {
-        callStatus = 'dialing';
-      }
-      if (callStatus) {
-        await query(
-          'UPDATE contacts SET call_status=$2, updated_at=NOW(), last_error=COALESCE($3, last_error) WHERE id=$1',
-          [contactId, callStatus, body.error ?? null]
-        );
-      }
-    }
-
-    res.json({ ok: true, orphaned: false });
+    const result = await processStatusUpdate({
+      providerCallSid: body.provider_call_sid,
+      status: body.status,
+      durationSec: body.duration_sec,
+      recordingUrl: body.recording_url,
+      contactId: body.contact_id,
+      attemptNumber: body.attempt_number,
+      error: body.error,
+      payload: req.body ?? {},
+    });
+    res.status(result.orphaned ? 202 : 200).json({ ok: true, ...result });
   } catch (err) {
     if (err?.name === 'ZodError') return res.status(400).json({ error: 'Invalid payload', details: err.issues });
     next(err);
@@ -76,60 +68,89 @@ router.post('/telephony/status', async (req, res, next) => {
 
 const transcriptSchema = z.object({
   provider_call_sid: z.string().trim().min(1),
-  transcript: z.string().optional().default(''),
-  duration_sec: z.coerce.number().int().min(0).optional().default(0),
-  recording_url: z.string().trim().url().optional().nullable(),
-  contact_id: z.coerce.number().int().optional().nullable(),
+  transcript: z.string().max(50000).optional().default(''),
+  duration_sec: z.coerce.number().finite().min(0).optional().default(0),
+  recording_url: z.string().trim().url().max(2000).optional().nullable(),
+  contact_id: z.coerce.number().int().positive().optional().nullable(),
 });
 
-router.post('/telephony/transcript', async (req, res, next) => {
+router.post('/telephony/transcript', requireWebhookToken, async (req, res, next) => {
   try {
     const body = transcriptSchema.parse(req.body ?? {});
     const sid = body.provider_call_sid;
+    let logRes = await query(
+      'SELECT id, contact_id FROM call_logs WHERE provider_call_sid=$1 LIMIT 1',
+      [sid]
+    );
 
-    let logRes = await query('SELECT id, contact_id FROM call_logs WHERE provider_call_sid=$1 LIMIT 1', [sid]);
     if (logRes.rowCount === 0) {
-      if (body.contact_id) {
+      if (!body.contact_id) {
         await query(
-          `INSERT INTO call_logs (contact_id, provider_call_sid, status, duration_sec, recording_url, transcript)
-           VALUES ($1,$2,'completed',$3,$4,$5)
-           ON CONFLICT (provider_call_sid) DO NOTHING`,
-          [body.contact_id, sid, body.duration_sec ?? 0, body.recording_url ?? null, body.transcript ?? '']
+          'INSERT INTO orphan_webhooks (provider_call_sid, event_type, payload) VALUES ($1,$2,$3)',
+          [sid, 'transcript', req.body ?? {}]
         );
-        logRes = await query('SELECT id, contact_id FROM call_logs WHERE provider_call_sid=$1 LIMIT 1', [sid]);
-      } else {
-        await query('INSERT INTO orphan_webhooks (provider_call_sid, event_type, payload) VALUES ($1,$2,$3)', [sid, 'transcript', req.body ?? {}]);
-        return res.status(202).json({ ok: true, orphaned: true, reason: 'No matching call_log/contact for provider_call_sid' });
+        return res.status(202).json({ ok: true, orphaned: true });
       }
+
+      const contact = await query('SELECT id FROM contacts WHERE id=$1', [body.contact_id]);
+      if (!contact.rows[0]) {
+        await query(
+          'INSERT INTO orphan_webhooks (provider_call_sid, event_type, payload) VALUES ($1,$2,$3)',
+          [sid, 'transcript', req.body ?? {}]
+        );
+        return res.status(202).json({ ok: true, orphaned: true });
+      }
+
+      await query(
+        `INSERT INTO call_logs
+           (contact_id, provider_call_sid, status, duration_sec, recording_url, transcript)
+         VALUES ($1,$2,'unknown',$3,$4,$5)
+         ON CONFLICT (provider_call_sid) DO NOTHING`,
+        [body.contact_id, sid, body.duration_sec, body.recording_url ?? null, body.transcript]
+      );
+      logRes = await query(
+        'SELECT id, contact_id FROM call_logs WHERE provider_call_sid=$1 LIMIT 1',
+        [sid]
+      );
     }
 
     const contactId = logRes.rows[0]?.contact_id;
     if (!contactId) {
-      await query('INSERT INTO orphan_webhooks (provider_call_sid, event_type, payload) VALUES ($1,$2,$3)', [sid, 'transcript', req.body ?? {}]);
-      return res.status(202).json({ ok: true, orphaned: true, reason: 'Call log missing contact_id' });
+      await query(
+        'INSERT INTO orphan_webhooks (provider_call_sid, event_type, payload) VALUES ($1,$2,$3)',
+        [sid, 'transcript', req.body ?? {}]
+      );
+      return res.status(202).json({ ok: true, orphaned: true });
     }
 
-    const classification = await classifyIntent({ transcript: body.transcript, durationSec: body.duration_sec });
+    const classification = await classifyIntent({
+      transcript: body.transcript,
+      durationSec: body.duration_sec,
+    });
     const interestStatus = mapIntentToInterest(classification.intent);
 
     await query(
       `UPDATE call_logs
        SET transcript=$2,
            duration_sec=GREATEST(duration_sec, $3::int),
-           recording_url=COALESCE($4, recording_url),
-           classification_reason=$5,
-           status=COALESCE(status, 'completed')
+           recording_url=COALESCE($4, recording_url)
        WHERE provider_call_sid=$1`,
-      [sid, body.transcript ?? '', body.duration_sec ?? 0, body.recording_url ?? null, classification.reason]
+      [sid, body.transcript, Math.floor(body.duration_sec), body.recording_url ?? null]
     );
 
     await query(
-      `UPDATE contacts
+      `UPDATE contacts c
        SET interest_status=$2,
-           call_status=CASE WHEN call_status='dialing' THEN 'completed' ELSE call_status END,
+           call_status=CASE
+             WHEN c.call_status='dialing' AND EXISTS (
+               SELECT 1 FROM call_logs l
+               WHERE l.provider_call_sid=$3 AND l.contact_id=c.id AND l.status='completed'
+             ) THEN 'completed'
+             ELSE c.call_status
+           END,
            updated_at=NOW()
-       WHERE id=$1`,
-      [contactId, interestStatus]
+       WHERE c.id=$1`,
+      [contactId, interestStatus, sid]
     );
 
     res.json({
@@ -141,7 +162,7 @@ router.post('/telephony/transcript', async (req, res, next) => {
         intent: classification.intent,
         interest_status: interestStatus,
         reason: classification.reason,
-        skipped: !!classification.skipped,
+        skipped: Boolean(classification.skipped),
         source: classification.source || 'fallback',
       },
     });
@@ -151,40 +172,62 @@ router.post('/telephony/transcript', async (req, res, next) => {
   }
 });
 
-router.all('/exotel/status', async (req, res, next) => {
+function parseCustomField(value) {
+  if (value && typeof value === 'object') return value;
+  if (typeof value !== 'string' || !value.trim()) return {};
   try {
-    const src = { ...(req.query || {}), ...(req.body || {}) };
-    const sid = String(src.CallSid || src.Sid || src.provider_call_sid || '').trim();
-    if (!sid) {
-      return res.status(400).json({ error: 'Missing CallSid in Exotel callback' });
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function getConversationDuration(call) {
+  const candidates = [
+    call.ConversationDuration,
+    call.conversation_duration,
+    call.ConversationDurationSeconds,
+    call.conversation_duration_sec,
+  ];
+  for (const candidate of candidates) {
+    if (candidate !== undefined && candidate !== null && candidate !== '') {
+      const duration = Number(candidate);
+      if (Number.isFinite(duration) && duration >= 0) return Math.floor(duration);
     }
+  }
 
-    let contactId = src.contact_id ? Number(src.contact_id) : null;
-    if (!contactId && src.CustomField) {
-      try {
-        const parsed = typeof src.CustomField === 'string' ? JSON.parse(src.CustomField) : src.CustomField;
-        if (parsed?.contact_id) contactId = Number(parsed.contact_id);
-      } catch {
-        // ignore malformed CustomField
-      }
-    }
+  const legDurations = Array.isArray(call.Legs)
+    ? call.Legs.map((leg) => Number(leg?.OnCallDuration)).filter((n) => Number.isFinite(n) && n >= 0)
+    : [];
+  if (legDurations.length) return Math.floor(Math.max(...legDurations));
 
-    const durationSec = Number(src.ConversationDuration ?? src.Duration ?? src.duration_sec ?? 0) || 0;
-    const recordingUrl = src.RecordingUrl || src.recording_url || null;
-    const status = String(src.Status || src.CallStatus || src.status || 'completed').toLowerCase();
+  const fallback = Number(call.Duration ?? call.duration_sec ?? 0);
+  return Number.isFinite(fallback) && fallback >= 0 ? Math.floor(fallback) : 0;
+}
 
-    req.body = {
-      provider_call_sid: sid,
-      status,
-      duration_sec: Math.max(0, Math.round(durationSec)),
-      recording_url: recordingUrl,
-      contact_id: Number.isFinite(contactId) ? contactId : null,
-      error: src.Error || src.error || null,
-    };
+router.post('/exotel/status', requireWebhookToken, parseMultipartWebhook, async (req, res, next) => {
+  try {
+    const payload = { ...(req.query || {}), ...(req.body || {}) };
+    const call = payload.Call || payload.call || payload;
+    const customField = parseCustomField(call.CustomField ?? payload.CustomField);
+    const sid = String(call.CallSid || call.Sid || call.provider_call_sid || '').trim();
+    if (!sid) return res.status(400).json({ error: 'Missing CallSid in Exotel callback' });
 
-    req.url = '/telephony/status';
-    req.method = 'POST';
-    return router.handle(req, res, next);
+    const contactId = customField.contact_id ?? call.contact_id ?? payload.contact_id ?? null;
+    const attemptNumber = customField.attempt_number ?? call.attempt_number ?? payload.attempt_number ?? null;
+    const result = await processStatusUpdate({
+      providerCallSid: sid,
+      status: call.Status ?? call.CallStatus ?? call.status,
+      durationSec: getConversationDuration(call),
+      recordingUrl: call.RecordingUrl ?? call.recording_url ?? null,
+      contactId,
+      attemptNumber,
+      error: call.Error ?? call.ErrorMessage ?? call.DetailedStatus ?? call.Reason ?? null,
+      payload: req.body ?? {},
+    });
+
+    res.status(result.orphaned ? 202 : 200).json({ ok: true, ...result });
   } catch (err) {
     next(err);
   }
@@ -192,9 +235,10 @@ router.all('/exotel/status', async (req, res, next) => {
 
 router.get('/orphans', async (req, res, next) => {
   try {
-    const limit = Math.min(Number(req.query.limit) || 100, 500);
+    const parsedLimit = Number(req.query.limit);
+    const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(1, parsedLimit), 500) : 100;
     const r = await query(
-      'SELECT id, provider_call_sid, event_type, payload, received_at FROM orphan_webhooks ORDER BY received_at DESC, id DESC LIMIT $1',
+      'SELECT id, provider_call_sid, event_type, payload, received_at FROM orphan_webhooks WHERE processed_at IS NULL ORDER BY received_at DESC, id DESC LIMIT $1',
       [limit]
     );
     res.json({ count: r.rows.length, orphans: r.rows });
