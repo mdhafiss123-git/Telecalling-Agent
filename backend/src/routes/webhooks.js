@@ -4,7 +4,10 @@ import multer from 'multer';
 import { z } from 'zod';
 import { query } from '../db/pool.js';
 import { classifyIntent, mapIntentToInterest } from '../services/classifier.js';
-import { processStatusUpdate } from '../services/webhook-status.js';
+import {
+  processDtmfInput,
+  processStatusUpdate,
+} from '../services/webhook-status.js';
 
 const router = express.Router();
 const parseMultipartWebhook = multer({
@@ -140,7 +143,14 @@ router.post('/telephony/transcript', requireWebhookToken, async (req, res, next)
 
     await query(
       `UPDATE contacts c
-       SET interest_status=$2,
+       SET interest_status=CASE
+             WHEN interest_source='dtmf' THEN interest_status
+             ELSE $2
+           END,
+           interest_source=CASE
+             WHEN interest_source='dtmf' THEN interest_source
+             ELSE 'transcript'
+           END,
            call_status=CASE
              WHEN c.call_status='dialing' AND EXISTS (
                SELECT 1 FROM call_logs l
@@ -181,6 +191,41 @@ function parseCustomField(value) {
   } catch {
     return {};
   }
+}
+
+function escapeXml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function dtmfActionUrl(attempt) {
+  const baseUrl = String(process.env.PUBLIC_BASE_URL || '').trim();
+  const token = String(process.env.EXOTEL_WEBHOOK_TOKEN || '').trim();
+  if (!baseUrl || token.length < 32) {
+    throw new Error('Public URL and webhook token are required for Exotel DTMF actions');
+  }
+  const url = new URL('/api/webhooks/exotel/dtmf', baseUrl);
+  url.searchParams.set('token', token);
+  url.searchParams.set('attempt', String(attempt));
+  return url.toString();
+}
+
+function dtmfResponseXml({ digits, attempt }) {
+  if (digits === '1') {
+    return '<?xml version="1.0" encoding="UTF-8"?><Response><Say>Thank you. We will follow up with you personally.</Say><Hangup/></Response>';
+  }
+  if (digits === '2') {
+    return '<?xml version="1.0" encoding="UTF-8"?><Response><Say>Okay, thank you.</Say><Hangup/></Response>';
+  }
+  if (attempt < 2) {
+    const action = escapeXml(dtmfActionUrl(2));
+    return `<?xml version="1.0" encoding="UTF-8"?><Response><Gather numDigits="1" timeout="5" action="${action}"><Say>We did not receive a valid response. Press 1 if interested, or press 2 if not interested.</Say></Gather><Say>We could not record a response. Thank you.</Say><Hangup/></Response>`;
+  }
+  return '<?xml version="1.0" encoding="UTF-8"?><Response><Say>We could not record a response. Thank you.</Say><Hangup/></Response>';
 }
 
 function getConversationDuration(call) {
@@ -228,6 +273,42 @@ router.post('/exotel/status', requireWebhookToken, parseMultipartWebhook, async 
     });
 
     res.status(result.orphaned ? 202 : 200).json({ ok: true, ...result });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/exotel/dtmf', requireWebhookToken, parseMultipartWebhook, async (req, res, next) => {
+  try {
+    const payload = { ...(req.query || {}), ...(req.body || {}) };
+    const storedPayload = { ...payload };
+    delete storedPayload.token;
+    delete storedPayload.attempt;
+    const call = payload.Call || payload.call || payload;
+    const sid = String(call.CallSid || call.Sid || call.provider_call_sid || '').trim();
+    if (!sid) return res.status(400).json({ error: 'Missing CallSid in Exotel DTMF callback' });
+
+    const customField = parseCustomField(call.CustomField ?? payload.CustomField);
+    const digitsValue = call.DigitsPressed ?? call.Digits ?? call.digits ?? payload.DigitsPressed ?? payload.Digits ?? payload.digits;
+    const digits = digitsValue === undefined || digitsValue === null ? '' : String(digitsValue).trim();
+    const attemptValue = Number(payload.attempt ?? payload.AttemptNumber ?? customField.attempt_number ?? 1);
+    const attempt = Number.isInteger(attemptValue) && attemptValue > 0 ? attemptValue : 1;
+    const finalResponse = digits === '1' || digits === '2' || attempt >= 2;
+    const result = await processDtmfInput({
+      providerCallSid: sid,
+      digits,
+      contactId: customField.contact_id ?? call.contact_id ?? payload.contact_id ?? null,
+      attemptNumber: customField.attempt_number ?? attempt,
+      finalResponse,
+      payload: storedPayload,
+    });
+
+    if (result.orphaned) {
+      return res.status(202).type('application/xml').send(
+        '<?xml version="1.0" encoding="UTF-8"?><Response><Say>We could not record your response. Thank you.</Say><Hangup/></Response>'
+      );
+    }
+    res.type('application/xml').status(200).send(dtmfResponseXml({ digits, attempt }));
   } catch (err) {
     next(err);
   }

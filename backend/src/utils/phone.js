@@ -1,90 +1,25 @@
-﻿const COUNTRY_PREFIXES = new Set(['0', '91', '+91', '0091', '+0', '091']);
-
-function cleanToken(token) {
-  return String(token || '').replace(/[()\-._]/g, '').trim();
-}
-
-function isNumericLike(token) {
-  return (cleanToken(token).match(/\d/g) || []).length >= 6;
-}
-
-function extractNames(tokens, usedIndexes) {
-  const words = tokens
-    .filter((_, idx) => !usedIndexes.has(idx))
-    .join(' ')
-    .replace(/^[\s:,;|/-]+|[\s:,;|/-]+$/g, '')
-    .replace(/^(name|contact|customer)\s*[:=#-]?\s*/i, '')
-    .replace(/\b(phone|mobile|contact number)\s*[:=#-]?\s*.*$/i, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!words || !/[a-zA-Z]/.test(words)) return null;
-  return words.slice(0, 120);
-}
-
-export function parseBulkContacts(text) {
+﻿export function parseBulkContacts(text) {
   const entries = [];
   const invalid = [];
-  const byPhone = new Map();
-  let lineCount = 0;
+  const seen = new Set();
+  let duplicates = 0;
+  const tokens = String(text || '').split(/[\s,;]+/).filter(Boolean);
 
-  const lines = String(text || '').split(/[\r\n;]+/);
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    lineCount += 1;
-
-    const tokens = line.split(/[\s,|/\t]+/).filter(Boolean);
-    const used = new Set();
-    const phones = [];
-
-    for (let i = 0; i < tokens.length; i += 1) {
-      if (used.has(i)) continue;
-      const first = cleanToken(tokens[i]);
-
-      if (normalizeIndianPhone(first)) {
-        used.add(i);
-        phones.push(normalizeIndianPhone(first));
-        continue;
-      }
-
-      if (COUNTRY_PREFIXES.has(first) || /^\+?0?91$/.test(first)) {
-        let joined = first;
-        let found = null;
-        for (let j = i + 1; j <= Math.min(i + 4, tokens.length - 1); j += 1) {
-          joined += cleanToken(tokens[j]);
-          const candidate = normalizeIndianPhone(joined);
-          if (candidate) {
-            found = candidate;
-            for (let k = i; k <= j; k += 1) used.add(k);
-            break;
-          }
-        }
-        if (found) {
-          phones.push(found);
-          continue;
-        }
-      }
-
-      if (isNumericLike(tokens[i])) {
-        invalid.push({ input: first || tokens[i], reason: 'Invalid Indian mobile number' });
-        used.add(i);
-      }
+  for (const token of tokens) {
+    const phone = normalizeIndianPhone(token);
+    if (!phone) {
+      invalid.push({ input: token, reason: 'Invalid Indian mobile number' });
+      continue;
     }
-
-    const name = phones.length === 1 ? extractNames(tokens, used) : null;
-    for (const phone of phones) {
-      const existing = byPhone.get(phone);
-      if (!existing) {
-        const entry = { name, phone_e164: phone };
-        byPhone.set(phone, entry);
-        entries.push(entry);
-      } else if (!existing.name && name) {
-        existing.name = name;
-      }
+    if (seen.has(phone)) {
+      duplicates += 1;
+      continue;
     }
+    seen.add(phone);
+    entries.push({ name: null, phone_e164: phone });
   }
 
-  return { entries, invalid, lines: lineCount };
+  return { entries, invalid, duplicates, lines: tokens.length };
 }
 
 /**

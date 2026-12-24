@@ -247,3 +247,194 @@ export async function reconcileOrphanStatusCallbacks(providerCallSid, contactId,
     }
   }
 }
+
+export async function processDtmfInput({
+  providerCallSid,
+  digits,
+  contactId = null,
+  attemptNumber = null,
+  finalResponse = true,
+  payload = {},
+}) {
+  const rawDigits = digits === undefined || digits === null ? '' : String(digits).trim();
+  if (rawDigits.length > 16) return { accepted: false, reason: 'Invalid DTMF payload' };
+  const eventType = rawDigits === '1' || rawDigits === '2'
+    ? 'digit'
+    : rawDigits
+      ? 'invalid'
+      : 'timeout';
+
+  const existing = await query(
+    'SELECT contact_id FROM call_logs WHERE provider_call_sid=$1 LIMIT 1',
+    [providerCallSid]
+  );
+  const resolvedContactId = existing.rows[0]?.contact_id ||
+    (Number.isInteger(Number(contactId)) && Number(contactId) > 0 ? Number(contactId) : null);
+  if (!resolvedContactId) {
+    const orphanId = await saveOrphan(providerCallSid, 'dtmf', {
+      ...payload,
+      DigitsPressed: rawDigits || null,
+      AttemptNumber: attemptNumber,
+      FinalResponse: finalResponse,
+    });
+    const racedLog = await query(
+      'SELECT contact_id FROM call_logs WHERE provider_call_sid=$1 LIMIT 1',
+      [providerCallSid]
+    );
+    if (!racedLog.rows[0]?.contact_id) return { accepted: false, orphaned: true };
+    const result = await processDtmfInput({
+      providerCallSid,
+      digits: rawDigits,
+      contactId: racedLog.rows[0].contact_id,
+      attemptNumber,
+      finalResponse,
+      payload,
+    });
+    if (orphanId && result.accepted) {
+      await query('UPDATE orphan_webhooks SET processed_at=NOW() WHERE id=$1', [orphanId]);
+    }
+    return result;
+  }
+
+  const contactResult = await query(
+    'SELECT id,campaign_id FROM contacts WHERE id=$1',
+    [resolvedContactId]
+  );
+  if (!contactResult.rows[0]) {
+    await saveOrphan(providerCallSid, 'dtmf', payload);
+    return { accepted: false, orphaned: true };
+  }
+
+  const safeAttempt = Number.isInteger(Number(attemptNumber)) && Number(attemptNumber) > 0
+    ? Number(attemptNumber)
+    : 0;
+  const insertedEvent = await query(
+    `INSERT INTO dtmf_events
+       (provider_call_sid,contact_id,campaign_id,attempt_number,event_type,digits)
+     VALUES ($1,$2,$3,$4,$5,$6)
+     ON CONFLICT DO NOTHING
+     RETURNING id`,
+    [
+      providerCallSid,
+      resolvedContactId,
+      contactResult.rows[0].campaign_id,
+      safeAttempt,
+      eventType,
+      rawDigits || null,
+    ]
+  );
+  if (insertedEvent.rowCount === 0) {
+    return { accepted: true, duplicate: true, orphaned: false };
+  }
+  if (!finalResponse) {
+    return { accepted: true, duplicate: false, final: false, orphaned: false };
+  }
+
+  const interestStatus = rawDigits === '1' ? 'yes' : rawDigits === '2' ? 'no' : 'uncertain';
+  const interestSource = eventType === 'digit'
+    ? 'dtmf'
+    : eventType === 'invalid'
+      ? 'dtmf_invalid'
+      : 'ivr_timeout';
+  const pendingFollowUp = rawDigits === '1';
+  const callLogResult = await query(
+    `INSERT INTO call_logs (contact_id,provider_call_sid,status,duration_sec,dtmf_input)
+     VALUES ($1,$2,'in-progress',0,$3)
+     ON CONFLICT (provider_call_sid) DO UPDATE
+     SET contact_id=COALESCE(call_logs.contact_id,EXCLUDED.contact_id),
+         dtmf_input=CASE
+           WHEN call_logs.dtmf_input IS NULL THEN EXCLUDED.dtmf_input
+           ELSE call_logs.dtmf_input
+         END
+     RETURNING id,contact_id,dtmf_input`,
+    [resolvedContactId, providerCallSid, rawDigits || null]
+  );
+  const callLog = callLogResult.rows[0];
+  if ((callLog.dtmf_input || '') !== rawDigits) {
+    return {
+      accepted: true,
+      duplicate: true,
+      orphaned: false,
+      reason: 'A DTMF response was already recorded for this call',
+    };
+  }
+
+  const contactUpdate = await query(
+    `UPDATE contacts c
+     SET interest_status=$2,
+         interest_source=$3,
+         pending_follow_up=$4,
+         updated_at=NOW()
+     WHERE c.id=$1
+       AND ($5::int=0 OR c.attempts=$5)
+       AND NOT EXISTS (
+         SELECT 1
+         FROM call_logs newer
+         WHERE newer.contact_id=c.id
+           AND (newer.created_at,newer.id) > (
+             SELECT current.created_at,current.id
+             FROM call_logs current
+             WHERE current.id=$6
+           )
+       )
+       AND c.interest_source <> 'dtmf'`,
+    [
+      callLog.contact_id,
+      interestStatus,
+      interestSource,
+      pendingFollowUp,
+      safeAttempt,
+      callLog.id,
+    ]
+  );
+
+  await query(
+    'UPDATE call_logs SET classification_reason=$2 WHERE id=$1',
+    [
+      callLog.id,
+      rawDigits === '1'
+        ? 'Customer pressed 1; marked interested and pending personal follow-up.'
+        : rawDigits === '2'
+          ? 'Customer pressed 2; marked not interested.'
+          : rawDigits
+            ? `Customer pressed unsupported key ${rawDigits}; marked uncertain.`
+            : 'No keypad response was received; marked uncertain.',
+    ]
+  );
+
+  return {
+    accepted: true,
+    duplicate: false,
+    orphaned: false,
+    providerCallSid,
+    dtmfInput: rawDigits || null,
+    interestStatus,
+    pendingFollowUp,
+    contactUpdated: contactUpdate.rowCount === 1,
+  };
+}
+
+export async function reconcileOrphanDtmfCallbacks(providerCallSid, contactId, attemptNumber) {
+  const orphanRows = await query(
+    `SELECT id,payload
+     FROM orphan_webhooks
+     WHERE provider_call_sid=$1 AND event_type='dtmf' AND processed_at IS NULL
+     ORDER BY received_at ASC,id ASC`,
+    [providerCallSid]
+  );
+
+  for (const orphan of orphanRows.rows) {
+    const payload = orphan.payload && typeof orphan.payload === 'object' ? orphan.payload : {};
+    const result = await processDtmfInput({
+      providerCallSid,
+      digits: payload.DigitsPressed ?? payload.digits ?? '',
+      contactId,
+      attemptNumber: payload.AttemptNumber ?? attemptNumber,
+      finalResponse: payload.FinalResponse !== false,
+      payload,
+    });
+    if (result.accepted) {
+      await query('UPDATE orphan_webhooks SET processed_at=NOW() WHERE id=$1', [orphan.id]);
+    }
+  }
+}

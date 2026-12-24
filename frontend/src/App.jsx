@@ -7,6 +7,29 @@ import {
 
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
 
+function previewBulkNumbers(text) {
+  const seen = new Set();
+  let invalid = 0;
+  let duplicates = 0;
+  const tokens = String(text || '').split(/[\s,;]+/).filter(Boolean);
+
+  for (const token of tokens) {
+    const compact = token.replace(/[().-]/g, '');
+    let digits = compact.replace(/\D/g, '');
+    if (compact.startsWith('+91') && digits.length === 12) digits = digits.slice(2);
+    else if (digits.startsWith('0091') && digits.length === 14) digits = digits.slice(4);
+    else if (digits.startsWith('91') && digits.length === 12) digits = digits.slice(2);
+    else if (digits.startsWith('0') && digits.length === 11) digits = digits.slice(1);
+    if (!/^[6-9]\d{9}$/.test(digits)) {
+      invalid += 1;
+      continue;
+    }
+    if (seen.has(digits)) duplicates += 1;
+    seen.add(digits);
+  }
+  return { valid: seen.size, invalid, duplicates };
+}
+
 const API = {
   async json(url, opts = {}) {
     const res = await fetch(`${API_BASE}${url}`, {
@@ -24,14 +47,22 @@ const API = {
     return data;
   },
   getCampaigns: () => API.json('/api/campaigns'),
-  createCampaign: (payload) => API.json('/api/campaigns', { method: 'POST', body: JSON.stringify(payload) }),
+  createCampaign: (payload, pitchFile) => {
+    if (!pitchFile) return API.json('/api/campaigns', { method: 'POST', body: JSON.stringify(payload) });
+    const fd = new FormData();
+    fd.append('campaign', JSON.stringify(payload));
+    fd.append('pitch_file', pitchFile);
+    return API.form('/api/campaigns', fd);
+  },
   uploadContacts: (id, file) => {
     const fd = new FormData();
     fd.append('file', file);
     return API.form(`/api/campaigns/${id}/contacts/upload`, fd);
   },
   addContact: (id, payload) => API.json(`/api/campaigns/${id}/contacts`, { method: 'POST', body: JSON.stringify(payload) }),
-  startCampaign: (id) => API.json(`/api/campaigns/${id}/start`, { method: 'POST', body: JSON.stringify({}) }),
+  bulkContacts: (id, numbers) => API.json(`/api/campaigns/${id}/contacts/bulk`, { method: 'POST', body: JSON.stringify({ numbers }) }),
+  contacts: (id, filter, offset = 0) => API.json(`/api/campaigns/${id}/contacts?filter=${filter}&offset=${offset}&limit=100`),
+  startCampaign: (id) => API.json(`/api/campaigns/${id}/start`, { method: 'POST', body: JSON.stringify({ consent_confirmed: true }) }),
   summary: (id) => API.json(`/api/campaigns/${id}/summary`),
   runs: (id) => API.json(`/api/campaigns/${id}/runs`),
   leads: (params) => API.json(`/api/leads?${new URLSearchParams(params).toString()}`),
@@ -47,12 +78,12 @@ const views = [
 ];
 
 const METRIC_FILTERS = {
-  total: { label: 'Total Contacts', description: 'All contacts in the selected campaign (classified view)', filter: () => true, interestParam: 'all' },
+  total: { label: 'Total Contacts', description: 'All contacts in the selected campaign' },
   ready: { label: 'Ready', description: 'Contacts with call status "ready"', filter: (c) => c.call_status === 'ready', interestParam: 'all' },
-  called: { label: 'Called', description: 'Contacts where call status is not "ready"', filter: (c) => c.call_status && c.call_status !== 'ready', interestParam: 'all' },
-  interested: { label: 'Interested', description: 'Contacts classified as interested', filter: (c) => c.interest_status === 'yes', interestParam: 'yes' },
-  not_interested: { label: 'Not Interested', description: 'Contacts classified as not interested', filter: (c) => c.interest_status === 'no', interestParam: 'no' },
-  uncertain: { label: 'Uncertain', description: 'Contacts classified as uncertain / unclassified', filter: (c) => c.interest_status === 'uncertain', interestParam: 'uncertain' },
+  called: { label: 'Called', description: 'Contacts with one or more call attempts' },
+  interested: { label: 'Interested', description: 'Contacts classified as interested' },
+  not_interested: { label: 'Not Interested', description: 'Contacts classified as not interested' },
+  uncertain: { label: 'Uncertain', description: 'Contacts classified as uncertain' },
 };
 
 function Badge({ tone = 'neutral', children }) {
@@ -132,13 +163,20 @@ export default function App() {
   const [notice, setNotice] = useState(null);
   const [error, setError] = useState(null);
   const [newCampaign, setNewCampaign] = useState({ name: '', pitch_mode: 'tts', pitch_text: '', pitch_audio_url: '', max_retries: 1 });
+  const [pitchFile, setPitchFile] = useState(null);
+  const [pitchPreviewUrl, setPitchPreviewUrl] = useState(null);
   const [uploadFile, setUploadFile] = useState(null);
   const [singleContact, setSingleContact] = useState({ name: '', phone: '' });
-  const [leadFilter, setLeadFilter] = useState('yes');
+  const [bulkNumbers, setBulkNumbers] = useState('');
+  const [bulkPreview, setBulkPreview] = useState({ valid: 0, invalid: 0, duplicates: 0 });
+  const [leadFilter, setLeadFilter] = useState('all');
+  const [leadOutcome, setLeadOutcome] = useState('all');
   const [leadSearch, setLeadSearch] = useState('');
   const [expandedLead, setExpandedLead] = useState(null);
   const [metricFilter, setMetricFilter] = useState(null);
   const [filterContacts, setFilterContacts] = useState([]);
+  const [filterCount, setFilterCount] = useState(0);
+  const [filterOffset, setFilterOffset] = useState(0);
   const [filterLoading, setFilterLoading] = useState(false);
   const [filterError, setFilterError] = useState(null);
 
@@ -157,9 +195,14 @@ export default function App() {
     const [s, r] = await Promise.all([API.summary(campaignId), API.runs(campaignId)]);
     setSummary(s);
     setRuns(r.runs || []);
+    if (s.campaign) {
+      setCampaigns((previous) => previous.map((campaign) =>
+        String(campaign.id) === String(campaignId) ? { ...campaign, ...s.campaign } : campaign
+      ));
+    }
   }
-  async function refreshLeads(campaignId = selectedId, interest = leadFilter, search = leadSearch) {
-    const params = { interest, search };
+  async function refreshLeads(campaignId = selectedId, interest = leadFilter, search = leadSearch, outcome = leadOutcome) {
+    const params = { interest, search, outcome };
     if (campaignId) params.campaign_id = campaignId;
     const data = await API.leads(params);
     setLeads(data.leads || []);
@@ -171,31 +214,19 @@ export default function App() {
   }
 
   async function fetchContactsForFilter(key, campaignId = selectedId) {
-    if (!campaignId) { setFilterContacts([]); return; }
+    if (!campaignId) { setFilterContacts([]); setFilterCount(0); return; }
     const meta = METRIC_FILTERS[key];
     if (!meta) return;
     setFilterLoading(true);
     setFilterError(null);
     try {
-      // Leads endpoint returns classified contacts (yes/no/uncertain). Fetch all buckets and merge.
-      // Unclassified-only contacts may not appear in this list; counts still come from summary.
-      const [yes, no, unc] = await Promise.all([
-        API.leads({ interest: 'yes', ...(campaignId ? { campaign_id: campaignId } : {}) }),
-        API.leads({ interest: 'no', ...(campaignId ? { campaign_id: campaignId } : {}) }),
-        API.leads({ interest: 'uncertain', ...(campaignId ? { campaign_id: campaignId } : {}) }),
-      ]);
-      const merged = [...(yes.leads || []), ...(no.leads || []), ...(unc.leads || [])];
-      const seen = new Set();
-      const rows = merged.filter((r) => {
-        const k = r.contact_id;
-        if (seen.has(k)) return false;
-        seen.add(k);
-        return true;
-      });
-      setFilterContacts(rows.filter(meta.filter));
+      const result = await API.contacts(campaignId, key, filterOffset);
+      setFilterContacts(result.contacts || []);
+      setFilterCount(result.count || 0);
     } catch (e) {
       setFilterError(e.message);
       setFilterContacts([]);
+      setFilterCount(0);
     } finally {
       setFilterLoading(false);
     }
@@ -209,22 +240,42 @@ export default function App() {
     refreshSelected(selectedId).catch((e) => setError(e.message));
     setMetricFilter(null);
     setFilterContacts([]);
+    setFilterCount(0);
+    setFilterOffset(0);
   }, [selectedId]);
 
-  useEffect(() => { if (active === 'leads') refreshLeads().catch((e) => setError(e.message)); }, [active, leadFilter, selectedId]);
+  useEffect(() => { if (active === 'leads') refreshLeads().catch((e) => setError(e.message)); }, [active, leadFilter, leadOutcome, selectedId]);
 
   useEffect(() => { if (active === 'orphans') refreshOrphans().catch((e) => setError(e.message)); }, [active]);
 
   useEffect(() => {
-    if (!selectedId || !['pipeline', 'runs', 'launcher'].includes(active)) return;
-    const t = setInterval(() => { refreshSelected(selectedId).catch(() => {}); }, 5000);
+    if (!selectedId) return;
+    const t = setInterval(() => {
+      refreshSelected(selectedId).catch(() => {});
+      if (active === 'leads') refreshLeads(selectedId).catch(() => {});
+      if (active === 'launcher' && metricFilter) fetchContactsForFilter(metricFilter, selectedId).catch(() => {});
+    }, 5000);
     return () => clearInterval(t);
-  }, [selectedId, active]);
+  }, [selectedId, active, metricFilter, filterOffset]);
 
   useEffect(() => {
     if (!metricFilter || !selectedId) return;
     fetchContactsForFilter(metricFilter, selectedId);
-  }, [metricFilter, selectedId]);
+  }, [metricFilter, selectedId, filterOffset]);
+
+  useEffect(() => {
+    setBulkPreview(previewBulkNumbers(bulkNumbers));
+  }, [bulkNumbers]);
+
+  useEffect(() => {
+    if (!pitchFile) {
+      setPitchPreviewUrl(null);
+      return undefined;
+    }
+    const url = URL.createObjectURL(pitchFile);
+    setPitchPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [pitchFile]);
 
   async function onRefresh() {
     setRefreshing(true);
@@ -251,11 +302,19 @@ export default function App() {
     setLoading(true); setError(null); setNotice(null);
     try {
       const payload = { ...newCampaign, max_retries: Number(newCampaign.max_retries || 0) };
-      if (payload.pitch_mode === 'tts') payload.pitch_audio_url = null;
-      if (payload.pitch_mode === 'audio') payload.pitch_text = null;
-      const data = await API.createCampaign(payload);
+      if (payload.pitch_mode === 'tts') {
+        payload.pitch_audio_url = null;
+        payload.pitch_audio_path = null;
+      } else {
+        payload.pitch_text = null;
+      }
+      if (payload.pitch_mode === 'audio_upload' && !pitchFile) {
+        throw new Error('Choose an MP3 or WAV pitch file.');
+      }
+      const data = await API.createCampaign(payload, payload.pitch_mode === 'audio_upload' ? pitchFile : null);
       setNotice(`Campaign created (#${data.campaign.id}).`);
       setNewCampaign({ name: '', pitch_mode: 'tts', pitch_text: '', pitch_audio_url: '', max_retries: 1 });
+      setPitchFile(null);
       await refreshCampaigns(true);
     } catch (err) { setError(err.message); } finally { setLoading(false); }
   }
@@ -288,8 +347,28 @@ export default function App() {
     } catch (err) { setError(err.message); } finally { setLoading(false); }
   }
 
+  async function onBulkAdd(runAfterAdd = false) {
+    if (!selectedId) return setError('Select a campaign first.');
+    if (!bulkNumbers.trim()) return setError('Paste at least one phone number.');
+    if (runAfterAdd && !window.confirm('I confirm these campaign contacts have consented to receive calls. Add valid contacts and start the campaign now?')) return;
+    setLoading(true); setError(null); setNotice(null);
+    try {
+      const result = await API.bulkContacts(selectedId, bulkNumbers);
+      setNotice(`Bulk contacts: ${result.inserted} added from ${result.valid} valid unique numbers, ${result.duplicates} duplicates, ${result.invalid} invalid.`);
+      await refreshSelected();
+      if (metricFilter) await fetchContactsForFilter(metricFilter, selectedId);
+      if (runAfterAdd) {
+        const runResult = await API.startCampaign(selectedId);
+        setNotice(`${result.inserted} contacts added. ${runResult.message || 'Campaign accepted; provider outcomes are pending.'}`);
+        await refreshSelected();
+        setActive('pipeline');
+      }
+    } catch (err) { setError(err.message); } finally { setLoading(false); }
+  }
+
   async function onStart() {
     if (!selectedId) return setError('Select a campaign first.');
+    if (!window.confirm('I confirm the selected campaign contacts have consented to receive calls. Start calling now?')) return;
     setLoading(true); setError(null); setNotice(null);
     try {
       const data = await API.startCampaign(selectedId);
@@ -327,6 +406,16 @@ export default function App() {
   const labelCls = "mb-1.5 block text-[13px] font-medium text-[#171717]";
   const primaryBtn = "inline-flex h-9 items-center justify-center gap-2 rounded-[6px] bg-[#171717] px-4 text-sm font-medium text-white transition-colors hover:bg-[#333333] disabled:opacity-50 disabled:cursor-not-allowed";
   const secondaryBtn = "inline-flex h-9 items-center justify-center gap-2 rounded-[6px] border border-[#EAEAEA] bg-white px-3 text-sm font-medium text-[#171717] transition-colors hover:bg-[#F5F5F5] disabled:opacity-50 disabled:cursor-not-allowed";
+  const reportFilters = [
+    { type: 'interest', value: 'yes', label: 'Interested', count: s.interested },
+    { type: 'interest', value: 'no', label: 'Not Interested', count: s.not_interested },
+    { type: 'interest', value: 'uncertain', label: 'Uncertain', count: s.uncertain },
+    { type: 'outcome', value: 'answered', label: 'Answered', count: s.answered },
+    { type: 'outcome', value: 'no-answer', label: 'No Answer', count: s.no_answer },
+    { type: 'outcome', value: 'failed', label: 'Failed', count: s.call_failed },
+    { type: 'outcome', value: 'pending_follow_up', label: 'Pending Follow-up', count: s.pending_follow_up },
+    { type: 'interest', value: 'all', label: 'All Leads', count: s.total },
+  ];
 
   return (
     <div className="min-h-screen bg-[#FAFAFA] text-[#171717]">
@@ -381,12 +470,12 @@ export default function App() {
         {active === 'launcher' && (
           <>
             <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
-              <StatCard label="Total Contacts" value={s.total ?? 0} icon={Users} active={metricFilter === 'total'} onClick={() => setMetricFilter((v) => v === 'total' ? null : 'total')} />
-              <StatCard label="Ready" value={s.ready ?? 0} icon={Clock3} active={metricFilter === 'ready'} onClick={() => setMetricFilter((v) => v === 'ready' ? null : 'ready')} />
-              <StatCard label="Called" value={s.called ?? 0} icon={Phone} active={metricFilter === 'called'} onClick={() => setMetricFilter((v) => v === 'called' ? null : 'called')} />
-              <StatCard label="Interested" value={s.interested ?? 0} icon={CheckCircle2} active={metricFilter === 'interested'} onClick={() => setMetricFilter((v) => v === 'interested' ? null : 'interested')} />
-              <StatCard label="Not Interested" value={s.not_interested ?? 0} icon={XCircle} active={metricFilter === 'not_interested'} onClick={() => setMetricFilter((v) => v === 'not_interested' ? null : 'not_interested')} />
-              <StatCard label="Uncertain" value={s.uncertain ?? 0} icon={AlertTriangle} active={metricFilter === 'uncertain'} onClick={() => setMetricFilter((v) => v === 'uncertain' ? null : 'uncertain')} />
+              <StatCard label="Total Contacts" value={s.total ?? 0} icon={Users} active={metricFilter === 'total'} onClick={() => { setFilterOffset(0); setMetricFilter((v) => v === 'total' ? null : 'total'); }} />
+              <StatCard label="Ready" value={s.ready ?? 0} icon={Clock3} active={metricFilter === 'ready'} onClick={() => { setFilterOffset(0); setMetricFilter((v) => v === 'ready' ? null : 'ready'); }} />
+              <StatCard label="Called" value={s.called ?? 0} icon={Phone} active={metricFilter === 'called'} onClick={() => { setFilterOffset(0); setMetricFilter((v) => v === 'called' ? null : 'called'); }} />
+              <StatCard label="Interested" value={s.interested ?? 0} icon={CheckCircle2} active={metricFilter === 'interested'} onClick={() => { setFilterOffset(0); setMetricFilter((v) => v === 'interested' ? null : 'interested'); }} />
+              <StatCard label="Not Interested" value={s.not_interested ?? 0} icon={XCircle} active={metricFilter === 'not_interested'} onClick={() => { setFilterOffset(0); setMetricFilter((v) => v === 'not_interested' ? null : 'not_interested'); }} />
+              <StatCard label="Uncertain" value={s.uncertain ?? 0} icon={AlertTriangle} active={metricFilter === 'uncertain'} onClick={() => { setFilterOffset(0); setMetricFilter((v) => v === 'uncertain' ? null : 'uncertain'); }} />
             </div>
 
             {metricFilter && (
@@ -395,14 +484,11 @@ export default function App() {
                   <div>
                     <div className="flex items-center gap-2">
                       <h2 className="text-[14px] font-semibold text-[#171717]">{METRIC_FILTERS[metricFilter].label}</h2>
-                      <span className="rounded-full border border-[#EAEAEA] bg-[#FAFAFA] px-2 py-0.5 text-[11px] font-mono text-[#666666] tabular-nums">{filterContacts.length}</span>
+                      <span className="rounded-full border border-[#EAEAEA] bg-[#FAFAFA] px-2 py-0.5 text-[11px] font-mono text-[#666666] tabular-nums">{filterCount}</span>
                     </div>
                     <p className="mt-1 text-[13px] text-[#666666]">{METRIC_FILTERS[metricFilter].description}{selectedCampaign ? ` · ${selectedCampaign.name}` : ''}</p>
-                    {(metricFilter === 'total' || metricFilter === 'ready' || metricFilter === 'called') && (
-                      <p className="mt-1 text-[12px] text-[#888888]">Showing contacts with classification records. Summary counts above remain authoritative.</p>
-                    )}
                   </div>
-                  <button onClick={() => setMetricFilter(null)} className={secondaryBtn}><X size={14} /> Close</button>
+                  <button onClick={() => { setMetricFilter(null); setFilterOffset(0); }} className={secondaryBtn}><X size={14} /> Close</button>
                 </div>
                 <div className="overflow-x-auto">
                   {filterLoading ? (
@@ -417,10 +503,14 @@ export default function App() {
                         <tr className="border-b border-[#EAEAEA] text-left text-[#666666]">
                           <th className="px-5 py-3 font-medium">Name</th>
                           <th className="px-5 py-3 font-medium">Phone</th>
+                          <th className="px-5 py-3 font-medium">Campaign</th>
                           <th className="px-5 py-3 font-medium">Call Status</th>
-                          <th className="px-5 py-3 font-medium">Interest / Outcome</th>
+                          <th className="px-5 py-3 font-medium">Interest</th>
+                          <th className="px-5 py-3 font-medium">Call Date</th>
+                          <th className="px-5 py-3 font-medium">Duration</th>
                           <th className="px-5 py-3 font-medium">Attempts</th>
-                          <th className="px-5 py-3 font-medium">Last Error</th>
+                          <th className="px-5 py-3 font-medium">Recording</th>
+                          <th className="px-5 py-3 font-medium">Transcript</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -428,16 +518,29 @@ export default function App() {
                           <tr key={c.contact_id} className="border-b border-[#F0F0F0] last:border-0 hover:bg-[#FAFAFA]">
                             <td className="px-5 py-3 text-[#171717]">{c.name || <span className="text-[#888888]">-</span>}</td>
                             <td className="px-5 py-3 font-mono text-[12px] text-[#171717] tabular-nums">{c.phone_e164 || '-'}</td>
+                            <td className="px-5 py-3">{c.campaign_name}</td>
                             <td className="px-5 py-3"><Badge tone={callStatusTone(c.call_status)}>{c.call_status || 'unknown'}</Badge></td>
                             <td className="px-5 py-3"><Badge tone={interestTone(c.interest_status)}>{interestLabel(c.interest_status)}</Badge></td>
-                            <td className="px-5 py-3 font-mono text-[12px] text-[#666666] tabular-nums">{c.attempts ?? 0}</td>
-                            <td className="px-5 py-3 max-w-[280px] truncate text-[12px] text-[#888888]" title={c.classification_reason || ''}>{c.call_status === 'failed' ? (c.classification_reason || 'See logs') : '-'}</td>
+                            <td className="px-5 py-3 whitespace-nowrap">{formatDate(c.call_date)}</td>
+                            <td className="px-5 py-3">{c.duration_sec ?? 0}s</td>
+                            <td className="px-5 py-3">{c.attempts ?? 0}</td>
+                            <td className="px-5 py-3">{c.recording_url ? 'Available' : 'Unavailable'}</td>
+                            <td className="px-5 py-3">{c.transcript ? 'Available' : 'Unavailable'}</td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
                   )}
                 </div>
+                {!filterLoading && filterCount > 100 && (
+                  <div className="flex items-center justify-between border-t border-[#EAEAEA] px-5 py-3 text-[12px] text-[#666666]">
+                    <span>{filterOffset + 1}-{Math.min(filterOffset + 100, filterCount)} of {filterCount}</span>
+                    <div className="flex gap-2">
+                      <button disabled={filterOffset === 0} onClick={() => setFilterOffset(Math.max(0, filterOffset - 100))} className={secondaryBtn}>Previous</button>
+                      <button disabled={filterOffset + 100 >= filterCount} onClick={() => setFilterOffset(filterOffset + 100)} className={secondaryBtn}>Next</button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -445,7 +548,7 @@ export default function App() {
               <div className="rounded-[8px] border border-[#EAEAEA] bg-white p-5">
                 <div className="mb-5">
                   <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#171717]">Campaign Setup</h2>
-                  <p className="mt-1 text-[13px] text-[#666666]">Create a campaign and choose TTS or audio pitch.</p>
+                  <p className="mt-1 text-[13px] text-[#666666]">Create a campaign and choose its pitch source.</p>
                 </div>
                 <form onSubmit={onCreateCampaign} className="space-y-4">
                   <div>
@@ -457,7 +560,8 @@ export default function App() {
                       <label className={labelCls}>Pitch mode</label>
                       <select className={inputCls} value={newCampaign.pitch_mode} onChange={(e) => setNewCampaign((v) => ({ ...v, pitch_mode: e.target.value }))}>
                         <option value="tts">TTS (text)</option>
-                        <option value="audio">Audio URL</option>
+                        <option value="audio_upload">Audio file upload</option>
+                        <option value="audio_url">Audio URL</option>
                       </select>
                     </div>
                     <div>
@@ -469,6 +573,13 @@ export default function App() {
                     <div>
                       <label className={labelCls}>Pitch text</label>
                       <textarea rows={4} className="w-full rounded-[6px] border border-[#EAEAEA] bg-white px-3 py-2 text-sm text-[#171717] placeholder:text-[#888888] outline-none transition-colors focus:border-[#171717]" value={newCampaign.pitch_text} onChange={(e) => setNewCampaign((v) => ({ ...v, pitch_text: e.target.value }))} placeholder="Hello, this is..." required />
+                      <p className="mt-2 text-[12px] text-[#888888]">Text is saved, but this project does not currently generate TTS audio. Exotel flow playback must be configured separately.</p>
+                    </div>
+                  ) : newCampaign.pitch_mode === 'audio_upload' ? (
+                    <div>
+                      <label className={labelCls}>MP3 or WAV pitch</label>
+                      <input type="file" accept=".mp3,.wav,audio/mpeg,audio/wav" className="block w-full text-[13px] text-[#666666] file:mr-3 file:h-9 file:rounded-[6px] file:border file:border-[#EAEAEA] file:bg-white file:px-3 file:text-[13px] file:font-medium file:text-[#171717] hover:file:bg-[#F5F5F5]" onChange={(e) => setPitchFile(e.target.files?.[0] || null)} />
+                      {pitchPreviewUrl && <audio controls className="mt-3 w-full" src={pitchPreviewUrl} />}
                     </div>
                   ) : (
                     <div>
@@ -484,11 +595,10 @@ export default function App() {
                 <div className="rounded-[8px] border border-[#EAEAEA] bg-white p-5">
                   <div className="mb-5">
                     <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#171717]">Contacts Upload</h2>
-                    <p className="mt-1 text-[13px] text-[#666666]">Upload CSV/XLSX with Name and Phone columns. Numbers are normalized to +91 E.164 and deduped.</p>
+                    <p className="mt-1 text-[13px] text-[#666666]">Upload CSV/XLSX with Name and Phone columns.</p>
                   </div>
                   <form onSubmit={onUpload} className="flex flex-col gap-3 sm:flex-row sm:items-end">
                     <div className="flex-1">
-                      <label className={labelCls}>File (.csv / .xlsx)</label>
                       <input type="file" accept=".csv,.xlsx" className="block w-full text-[13px] text-[#666666] file:mr-3 file:h-9 file:rounded-[6px] file:border file:border-[#EAEAEA] file:bg-white file:px-3 file:text-[13px] file:font-medium file:text-[#171717] hover:file:bg-[#F5F5F5]" onChange={(e) => setUploadFile(e.target.files?.[0] || null)} />
                     </div>
                     <button disabled={loading || !selectedId} className={secondaryBtn}><Upload size={14} /> Upload</button>
@@ -497,9 +607,18 @@ export default function App() {
                     <p className="text-[13px] font-medium text-[#171717]">Add single contact</p>
                     <form onSubmit={onAddContact} className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
                       <input className={inputCls} placeholder="Name (optional)" value={singleContact.name} onChange={(e) => setSingleContact((v) => ({ ...v, name: e.target.value }))} />
-                      <input className={inputCls} placeholder="Phone (+91...)" value={singleContact.phone} onChange={(e) => setSingleContact((v) => ({ ...v, phone: e.target.value }))} required />
+                      <input className={inputCls} placeholder="Phone number" value={singleContact.phone} onChange={(e) => setSingleContact((v) => ({ ...v, phone: e.target.value }))} required />
                       <button disabled={loading || !selectedId} className={secondaryBtn}>Add contact</button>
                     </form>
+                  </div>
+                  <div className="mt-5 border-t border-[#EAEAEA] pt-5">
+                    <p className="text-[13px] font-medium text-[#171717]">Bulk paste numbers</p>
+                    <textarea rows={4} className="mt-3 w-full rounded-[6px] border border-[#EAEAEA] bg-white px-3 py-2 text-sm text-[#171717] placeholder:text-[#888888] outline-none transition-colors focus:border-[#171717]" placeholder="Paste numbers separated by lines, commas, or semicolons" value={bulkNumbers} onChange={(e) => setBulkNumbers(e.target.value)} />
+                    <p className="mt-2 text-[12px] text-[#666666]">Valid: {bulkPreview.valid} · Invalid: {bulkPreview.invalid} · Duplicates: {bulkPreview.duplicates}</p>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      <button type="button" disabled={loading || !selectedId || bulkPreview.valid === 0} onClick={() => onBulkAdd(false)} className={secondaryBtn}>Add contacts</button>
+                      <button type="button" disabled={loading || !selectedId || bulkPreview.valid === 0} onClick={() => onBulkAdd(true)} className={primaryBtn}><Play size={14} /> Add &amp; Run Caller</button>
+                    </div>
                   </div>
                 </div>
 
@@ -507,7 +626,7 @@ export default function App() {
                   <div className="flex items-start justify-between gap-4">
                     <div>
                       <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#171717]">Run Caller</h2>
-                      <p className="mt-1 text-[13px] text-[#666666]">Marks campaign running and queues ready contacts (concurrency-controlled, retry cap respected).</p>
+                      <p className="mt-1 text-[13px] text-[#666666]">Starts the existing campaign runner for eligible contacts.</p>
                       {selectedCampaign && <p className="mt-3 text-[12px] text-[#666666]">Selected: <span className="font-medium text-[#171717]">#{selectedCampaign.id} {selectedCampaign.name}</span> <span className="text-[#888888]">·</span> status <span className="font-mono text-[12px] text-[#171717]">{selectedCampaign.status}</span></p>}
                     </div>
                     <button onClick={onStart} disabled={loading || !selectedId} className={primaryBtn}>
@@ -515,7 +634,7 @@ export default function App() {
                     </button>
                   </div>
                   <div className="mt-4 rounded-[6px] border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2.5 text-[12px] text-[#92400E]">
-                    Real calls require complete Exotel credentials, an assigned virtual number, a configured flow, and an authenticated callback URL. Simulation requires EXOTEL_DEV_MODE=true and NODE_ENV=development.
+                    Real calls require complete Exotel configuration and consented contacts. Campaign pitch playback depends on the configured Exotel flow and has not been live-verified; TTS mode stores text but does not generate audio. Simulation requires EXOTEL_DEV_MODE=true and NODE_ENV=development.
                   </div>
                 </div>
               </div>
@@ -575,12 +694,12 @@ export default function App() {
                 <p className="mt-2 text-[24px] font-semibold font-mono tabular-nums text-[#171717]">{run?.dialing ?? 0}</p>
               </div>
               <div className="rounded-[8px] border border-[#EAEAEA] bg-white p-4">
-                <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#666666]">Playing pitch</p>
-                <p className="mt-2 text-[24px] font-semibold font-mono tabular-nums text-[#171717]">{run?.dialing ?? 0}</p>
+                <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#666666]">Pitch playback</p>
+                <p className="mt-2 text-[18px] font-semibold text-[#888888]">Unavailable</p>
               </div>
               <div className="rounded-[8px] border border-[#EAEAEA] bg-white p-4">
-                <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#666666]">Listening</p>
-                <p className="mt-2 text-[24px] font-semibold font-mono tabular-nums text-[#171717]">0</p>
+                <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#666666]">Response capture</p>
+                <p className="mt-2 text-[18px] font-semibold text-[#888888]">Not reported</p>
               </div>
               <div className="rounded-[8px] border border-[#EAEAEA] bg-white p-4">
                 <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#666666]">Ready queue</p>
@@ -598,8 +717,8 @@ export default function App() {
               <div className="grid grid-cols-1 gap-4 p-5 md:grid-cols-3">
                 {[
                   { title: 'Dialing', desc: 'Contacts currently being dialed / awaiting provider callback.', count: run?.dialing ?? 0 },
-                  { title: 'Playing Pitch', desc: 'Placeholder stage (real-time state requires telephony media events).', count: run?.dialing ?? 0 },
-                  { title: 'Listening', desc: 'Placeholder stage (STT stream hook to be wired in next phase).', count: 0 },
+                  { title: 'Pitch Playback', desc: 'The current flow does not report media playback state.', count: 'Unavailable' },
+                  { title: 'Response Capture', desc: 'DTMF callback state is not exposed as a live pipeline stage.', count: 'Not reported' },
                 ].map((col) => (
                   <div key={col.title} className="rounded-[8px] border border-[#EAEAEA] bg-[#FAFAFA] p-4">
                     <div className="flex items-center justify-between">
@@ -622,7 +741,7 @@ export default function App() {
             <div className="flex flex-col gap-3 border-b border-[#EAEAEA] px-5 py-4 md:flex-row md:items-center md:justify-between">
               <div>
                 <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#171717]">Leads & Reporting</h2>
-                <p className="mt-1 text-[13px] text-[#666666]">Classified contacts with recording, transcript, and export.</p>
+                <p className="mt-1 text-[13px] text-[#666666]">Campaign contacts with actual call outcomes, interest, recording, and transcript data.</p>
               </div>
               <div className="flex items-center gap-2">
                 <button onClick={exportLeadsCsv} className={secondaryBtn}><Download size={14} /> Export CSV</button>
@@ -631,9 +750,22 @@ export default function App() {
             </div>
             <div className="flex flex-col gap-3 border-b border-[#EAEAEA] px-5 py-4 md:flex-row md:items-center md:justify-between">
               <div className="flex flex-wrap gap-2">
-                {[{ key: 'yes', label: 'Interested' }, { key: 'uncertain', label: 'Uncertain' }, { key: 'no', label: 'Not interested' }, { key: 'all', label: 'All classified' }].map((t) => (
-                  <button key={t.key} onClick={() => setLeadFilter(t.key)} className={`h-8 rounded-[6px] px-3 text-[13px] font-medium transition-colors ${leadFilter === t.key ? 'bg-[#171717] text-white' : 'border border-[#EAEAEA] bg-white text-[#666666] hover:bg-[#F5F5F5] hover:text-[#171717]'}`}>{t.label}</button>
-                ))}
+                {reportFilters.map((filter) => {
+                  const selected = filter.type === 'interest'
+                    ? leadFilter === filter.value && leadOutcome === 'all'
+                    : leadOutcome === filter.value;
+                  return (
+                  <button key={`${filter.type}-${filter.value}`} onClick={() => {
+                    if (filter.type === 'interest') {
+                      setLeadFilter(filter.value);
+                      setLeadOutcome('all');
+                    } else {
+                      setLeadFilter('all');
+                      setLeadOutcome(filter.value);
+                    }
+                  }} className={`h-8 rounded-[6px] px-3 text-[13px] font-medium transition-colors ${selected ? 'bg-[#171717] text-white' : 'border border-[#EAEAEA] bg-white text-[#666666] hover:bg-[#F5F5F5] hover:text-[#171717]'}`}>{filter.label} <span className="ml-1 font-mono tabular-nums">{filter.count ?? 0}</span></button>
+                  );
+                })}
               </div>
               <div className="relative w-full md:w-80">
                 <Search size={14} className="absolute left-3 top-2.5 text-[#888888]" />
@@ -647,6 +779,7 @@ export default function App() {
                     <th className="px-4 py-3 font-medium w-10"></th>
                     <th className="px-4 py-3 font-medium">Name</th>
                     <th className="px-4 py-3 font-medium">Phone</th>
+                    <th className="px-4 py-3 font-medium">Campaign</th>
                     <th className="px-4 py-3 font-medium">Interest</th>
                     <th className="px-4 py-3 font-medium">Call</th>
                     <th className="px-4 py-3 font-medium">Duration</th>
@@ -654,7 +787,7 @@ export default function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  {leads.length === 0 && <tr><td colSpan={7} className="px-5 py-10 text-center text-[13px] text-[#666666]">No leads found for this filter.</td></tr>}
+                  {leads.length === 0 && <tr><td colSpan={8} className="px-5 py-10 text-center text-[13px] text-[#666666]">No leads found for this filter.</td></tr>}
                   {leads.map((l) => {
                     const open = expandedLead === l.contact_id;
                     return (
@@ -665,6 +798,7 @@ export default function App() {
                           </td>
                           <td className="px-4 py-3 font-medium text-[#171717]">{l.name || '-'}</td>
                           <td className="px-4 py-3 font-mono text-[12px] text-[#171717] tabular-nums">{l.phone_e164}</td>
+                          <td className="px-4 py-3">{l.campaign_name}</td>
                           <td className="px-4 py-3"><Badge tone={interestTone(l.interest_status)}>{interestLabel(l.interest_status)}</Badge></td>
                           <td className="px-4 py-3"><Badge tone={callStatusTone(l.call_status)}>{l.call_status}</Badge></td>
                           <td className="px-4 py-3 font-mono text-[12px] text-[#666666] tabular-nums">{l.duration_sec ?? 0}s</td>
@@ -673,17 +807,18 @@ export default function App() {
                         {open && (
                           <tr className="border-b border-[#F0F0F0] bg-[#FAFAFA]">
                             <td></td>
-                            <td colSpan={6} className="px-4 py-4">
+                            <td colSpan={7} className="px-4 py-4">
                               <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
                                 <div>
                                   <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#666666]">Recording</p>
                                   {l.recording_url ? <audio controls className="mt-2 w-full" src={l.recording_url} /> : <p className="mt-2 text-[13px] text-[#888888]">No recording URL.</p>}
                                   <p className="mt-2 break-all font-mono text-[11px] text-[#888888]">Provider SID: <span className="text-[#666666]">{l.provider_call_sid || '-'}</span></p>
+                                  <p className="mt-1 text-[12px] text-[#666666]">DTMF response: <span className="font-mono text-[#171717]">{l.dtmf_input || 'Unavailable'}</span> · Follow-up: <span className="text-[#171717]">{l.pending_follow_up ? 'Pending' : 'No'}</span></p>
                                 </div>
                                 <div>
                                   <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#666666]">Transcript</p>
                                   <p className="mt-2 whitespace-pre-wrap rounded-[6px] border border-[#EAEAEA] bg-white p-3 text-[13px] leading-relaxed text-[#171717]">{l.transcript || 'No transcript available.'}</p>
-                                  <p className="mt-2 text-[12px] text-[#666666]"><span className="font-medium text-[#171717]">Reason:</span> {l.classification_reason || '-'}</p>
+                                  <p className="mt-2 text-[12px] text-[#666666]"><span className="font-medium text-[#171717]">Source:</span> {l.interest_source || 'Unavailable'} · <span className="font-medium text-[#171717]">Reason:</span> {l.classification_reason || '-'}</p>
                                 </div>
                               </div>
                             </td>

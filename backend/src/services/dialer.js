@@ -9,10 +9,23 @@ import {
   sanitizeProviderMessage,
   validateExotelConfig,
 } from './exotel.js';
-import { reconcileOrphanStatusCallbacks } from './webhook-status.js';
+import {
+  reconcileOrphanDtmfCallbacks,
+  reconcileOrphanStatusCallbacks,
+} from './webhook-status.js';
+import { createCampaignAudioSignedUrl } from './storage.js';
 
 const runningCampaigns = new Set();
-const TERMINAL_CALL_STATUSES = ['completed', 'failed', 'busy', 'no-answer', 'canceled'];
+const PRESERVED_CALL_STATUSES = [
+  'completed',
+  'failed',
+  'busy',
+  'no-answer',
+  'canceled',
+  'ringing',
+  'answered',
+  'in-progress',
+];
 const RUNNER_POLL_MS = 1000;
 
 function sleep(ms) {
@@ -79,11 +92,17 @@ export async function processContact({ contact, campaign, runId = null }) {
   }
 
   const { config } = providerConfig;
+  const campaignForCall = campaign?.pitch_mode === 'audio_upload' && campaign.pitch_audio_path
+    ? {
+        ...campaign,
+        pitch_audio_url: await createCampaignAudioSignedUrl(campaign.pitch_audio_path, 60 * 60),
+      }
+    : campaign;
   const request = buildExotelCallRequest({
     config,
     recipientPhone,
     contactId,
-    campaign,
+    campaign: campaignForCall,
     runId,
     attemptNumber,
   });
@@ -120,9 +139,14 @@ export async function processContact({ contact, campaign, runId = null }) {
            WHEN call_logs.status = ANY($3::text[]) THEN call_logs.status
            ELSE EXCLUDED.status
          END`,
-    [contactId, exotelResponse.callSid, TERMINAL_CALL_STATUSES]
+    [contactId, exotelResponse.callSid, PRESERVED_CALL_STATUSES]
   );
   await reconcileOrphanStatusCallbacks(
+    exotelResponse.callSid,
+    contactId,
+    attemptNumber
+  );
+  await reconcileOrphanDtmfCallbacks(
     exotelResponse.callSid,
     contactId,
     attemptNumber
