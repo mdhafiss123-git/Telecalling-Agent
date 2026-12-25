@@ -50,7 +50,7 @@ function compatibleWav() {
 }
 
 test('mounted campaign contacts API returns selected campaign details and rejects unauthenticated access', async (t) => {
-  setEnvironment(t, { DASHBOARD_API_TOKEN: DASHBOARD_TOKEN });
+  setEnvironment(t, { DASHBOARD_API_TOKEN: `  ${DASHBOARD_TOKEN}  ` });
   let queries = 0;
   t.mock.method(pool, 'query', async (sql) => {
     queries += 1;
@@ -75,6 +75,12 @@ test('mounted campaign contacts API returns selected campaign details and reject
   const baseUrl = await listen(t);
   const unauthorized = await fetch(`${baseUrl}/api/campaigns/12/contacts`);
   assert.equal(unauthorized.status, 401);
+  assert.equal(queries, 0);
+
+  const invalid = await fetch(`${baseUrl}/api/campaigns/12/contacts`, {
+    headers: { Authorization: 'Bearer invalid-dashboard-token' },
+  });
+  assert.equal(invalid.status, 401);
   assert.equal(queries, 0);
 
   const response = await fetch(`${baseUrl}/api/campaigns/12/contacts?filter=total`, {

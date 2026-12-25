@@ -8,19 +8,40 @@ import {
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
 const DASHBOARD_TOKEN_KEY = 'telecalling-dashboard-token';
 
-function dashboardHeaders(headers = {}) {
-  const token = sessionStorage.getItem(DASHBOARD_TOKEN_KEY);
+function currentDashboardToken() {
+  return String(sessionStorage.getItem(DASHBOARD_TOKEN_KEY) || '').trim();
+}
+
+function dashboardHeaders(headers = {}, token = currentDashboardToken()) {
   return {
     ...headers,
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
 }
 
-function requestFailed(res, data) {
-  if (res.status === 401) window.dispatchEvent(new Event('dashboard-auth-required'));
+function requestFailed(res, data, tokenSent) {
+  if (res.status === 401 && tokenSent === currentDashboardToken()) {
+    window.dispatchEvent(new Event('dashboard-auth-required'));
+  }
   return new Error([data.error, ...(Array.isArray(data.details) ? data.details : [])]
     .filter(Boolean)
     .join(': ') || `Request failed (${res.status})`);
+}
+
+async function dashboardFetch(url, options = {}) {
+  let token = currentDashboardToken();
+  const send = (requestToken) => fetch(url, {
+    ...options,
+    headers: dashboardHeaders(options.headers || {}, requestToken),
+  });
+  let response = await send(token);
+  const refreshedToken = currentDashboardToken();
+  if (response.status === 401 && refreshedToken && refreshedToken !== token) {
+    await response.body?.cancel();
+    token = refreshedToken;
+    response = await send(token);
+  }
+  return { response, token };
 }
 
 function previewBulkNumbers(text) {
@@ -48,22 +69,21 @@ function previewBulkNumbers(text) {
 
 const API = {
   async json(url, opts = {}) {
-    const res = await fetch(`${API_BASE}${url}`, {
+    const { response, token } = await dashboardFetch(`${API_BASE}${url}`, {
       ...opts,
-      headers: dashboardHeaders({ 'Content-Type': 'application/json', ...(opts.headers || {}) }),
+      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw requestFailed(res, data);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw requestFailed(response, data, token);
     return data;
   },
   async form(url, formData) {
-    const res = await fetch(`${API_BASE}${url}`, {
+    const { response, token } = await dashboardFetch(`${API_BASE}${url}`, {
       method: 'POST',
       body: formData,
-      headers: dashboardHeaders(),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw requestFailed(res, data);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw requestFailed(response, data, token);
     return data;
   },
   getCampaigns: () => API.json('/api/campaigns'),
@@ -91,14 +111,12 @@ const API = {
   leads: (params) => API.json(`/api/leads?${new URLSearchParams(params).toString()}`),
   orphans: () => API.json('/api/webhooks/orphans'),
   recording: async (contactId) => {
-    const res = await fetch(`${API_BASE}/api/leads/${contactId}/recording`, {
-      headers: dashboardHeaders(),
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw requestFailed(res, data);
+    const { response, token } = await dashboardFetch(`${API_BASE}/api/leads/${contactId}/recording`);
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw requestFailed(response, data, token);
     }
-    return res.blob();
+    return response.blob();
   },
 };
 
@@ -429,15 +447,24 @@ export default function App() {
   async function onDashboardLogin(e) {
     e.preventDefault();
     setAuthError('');
-    sessionStorage.setItem(DASHBOARD_TOKEN_KEY, dashboardToken.trim());
+    const token = dashboardToken.trim();
+    sessionStorage.setItem(DASHBOARD_TOKEN_KEY, token);
     try {
       await refreshCampaigns(true);
       setAuthRequired(false);
       setDashboardToken('');
+      setError(null);
     } catch (err) {
       sessionStorage.removeItem(DASHBOARD_TOKEN_KEY);
+      setAuthRequired(true);
       setAuthError(err.message);
     }
+  }
+
+  function onDashboardTokenReset() {
+    sessionStorage.removeItem(DASHBOARD_TOKEN_KEY);
+    setDashboardToken('');
+    setAuthError('');
   }
 
   async function loadRecording(contactId) {
@@ -507,7 +534,10 @@ export default function App() {
             required
           />
           {authError && <p className="mt-3 text-[13px] text-[#991B1B]">{authError}</p>}
-          <button type="submit" className="mt-4 h-9 rounded-[6px] bg-[#171717] px-4 text-sm font-medium text-white">Continue</button>
+          <div className="mt-4 flex gap-2">
+            <button type="submit" className="h-9 rounded-[6px] bg-[#171717] px-4 text-sm font-medium text-white">Continue</button>
+            <button type="button" onClick={onDashboardTokenReset} className="h-9 rounded-[6px] border border-[#EAEAEA] bg-white px-3 text-sm font-medium text-[#171717] hover:bg-[#F5F5F5]">Reset token</button>
+          </div>
         </form>
       </div>
     );
