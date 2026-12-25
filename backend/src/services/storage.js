@@ -64,21 +64,95 @@ export function validateAudioUpload(file) {
     throw error;
   }
 
-  const isWav = type.signature === 'wav' &&
-    file.buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    file.buffer.subarray(8, 12).toString('ascii') === 'WAVE';
-  const isMp3 = type.signature === 'mp3' &&
-    (
-      file.buffer.subarray(0, 3).toString('ascii') === 'ID3' ||
-      (file.buffer[0] === 0xff && (file.buffer[1] & 0xe0) === 0xe0)
-    );
+  const isWav = type.signature === 'wav' && validExotelWav(file.buffer);
+  const isMp3 = type.signature === 'mp3' && validExotelMp3(file.buffer);
   if (!isWav && !isMp3) {
-    const error = new Error('The audio file content does not match an MP3 or WAV file');
+    const error = new Error('Audio must be Exotel-compatible 8 kHz mono MP3 or 16-bit PCM WAV');
     error.status = 400;
     throw error;
   }
 
   return { ...type, contentType: type.signature === 'mp3' ? 'audio/mpeg' : 'audio/wav' };
+}
+
+function validExotelWav(buffer) {
+  if (
+    buffer.length < 44 ||
+    buffer.subarray(0, 4).toString('ascii') !== 'RIFF' ||
+    buffer.subarray(8, 12).toString('ascii') !== 'WAVE'
+  ) return false;
+
+  let offset = 12;
+  let validFormat = false;
+  let hasAudioData = false;
+  while (offset + 8 <= buffer.length) {
+    const chunkName = buffer.subarray(offset, offset + 4).toString('ascii');
+    const chunkSize = buffer.readUInt32LE(offset + 4);
+    const chunkStart = offset + 8;
+    if (chunkStart + chunkSize > buffer.length) return false;
+    if (chunkName === 'fmt ' && chunkSize >= 16) {
+      validFormat = buffer.readUInt16LE(chunkStart) === 1 &&
+        buffer.readUInt16LE(chunkStart + 2) === 1 &&
+        buffer.readUInt32LE(chunkStart + 4) === 8000 &&
+        buffer.readUInt16LE(chunkStart + 14) === 16;
+    }
+    if (chunkName === 'data' && chunkSize > 0) hasAudioData = true;
+    offset = chunkStart + chunkSize + (chunkSize % 2);
+  }
+  return validFormat && hasAudioData;
+}
+
+function validExotelMp3(buffer) {
+  let offset = 0;
+  if (buffer.subarray(0, 3).toString('ascii') === 'ID3' && buffer.length >= 10) {
+    const tagSize = ((buffer[6] & 0x7f) << 21) |
+      ((buffer[7] & 0x7f) << 14) |
+      ((buffer[8] & 0x7f) << 7) |
+      (buffer[9] & 0x7f);
+    offset = Math.min(buffer.length, 10 + tagSize);
+  }
+
+  const scanEnd = Math.min(buffer.length - 3, offset + 64 * 1024);
+  const mpeg1Bitrates = {
+    1: [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+    2: [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+    3: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+  };
+  const lowerMpegBitrates = {
+    1: [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+    2: [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+    3: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+  };
+  for (; offset < scanEnd; offset += 1) {
+    const header = buffer.readUInt32BE(offset);
+    const version = (header >>> 19) & 0x3;
+    const layer = (header >>> 17) & 0x3;
+    const bitrateIndex = (header >>> 12) & 0xf;
+    const sampleRateIndex = (header >>> 10) & 0x3;
+    const channelMode = (header >>> 6) & 0x3;
+    if (
+      ((header >>> 21) & 0x7ff) !== 0x7ff ||
+      version === 1 ||
+      layer === 0 ||
+      bitrateIndex === 0 ||
+      bitrateIndex === 0xf ||
+      sampleRateIndex === 0x3
+    ) continue;
+
+    const baseRates = version === 3 ? [44100, 48000, 32000] :
+      version === 2 ? [22050, 24000, 16000] : [11025, 12000, 8000];
+    if (baseRates[sampleRateIndex] !== 8000 || channelMode !== 3) continue;
+
+    const bitrateTable = version === 3 ? mpeg1Bitrates : lowerMpegBitrates;
+    const bitrate = bitrateTable[4 - layer][bitrateIndex] * 1000;
+    const padding = (header >>> 9) & 1;
+    const coefficient = layer === 3 ? (version === 3 ? 12 : 12) :
+      (version === 3 || layer === 2 ? 144 : 72);
+    const frameLength = Math.floor(coefficient * bitrate / baseRates[sampleRateIndex] + padding) *
+      (layer === 3 ? 4 : 1);
+    if (buffer.length - offset >= frameLength) return true;
+  }
+  return false;
 }
 
 function storagePathUrl(config, action, objectPath = '') {

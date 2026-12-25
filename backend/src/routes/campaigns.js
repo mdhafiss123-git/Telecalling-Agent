@@ -18,6 +18,7 @@ import {
   startCampaignRun,
 } from '../services/dialer.js';
 import { ExotelConfigurationError } from '../services/exotel.js';
+import { isSupportedPlaybackAudioUrl } from '../utils/audio.js';
 
 const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
@@ -54,34 +55,6 @@ function parseRequestBody(req) {
     return JSON.parse(req.body.campaign);
   }
   return req.body;
-}
-
-function isPublicHttpsAudioUrl(value) {
-  let url;
-  try {
-    url = new URL(value);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== 'https:' || url.username || url.password || url.port) return false;
-  const host = url.hostname.toLowerCase();
-  return !(
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host === '::1' ||
-    /^127\./.test(host) ||
-    /^10\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-    host === '169.254.169.254'
-  );
-}
-
-function isSupportedPlaybackAudioUrl(value) {
-  if (!isPublicHttpsAudioUrl(value)) return false;
-  const url = new URL(value);
-  return /\.(mp3|wav)$/i.test(url.pathname);
 }
 
 router.post('/', handlePitchUpload, async (req, res, next) => {
@@ -182,7 +155,10 @@ router.get('/:id/contacts', async (req, res, next) => {
               cl.status AS last_call_status,
               cl.duration_sec,
               cl.dtmf_input,
-              cl.recording_url,
+              (camp.recording_consent_confirmed_at IS NOT NULL
+               AND camp.recording_consent_confirmed_at <= cl.created_at
+               AND cl.provider_call_sid IS NOT NULL
+               AND cl.status='completed') AS recording_available,
               cl.transcript,
               cl.classification_reason,
               cl.created_at AS call_date
@@ -390,8 +366,10 @@ router.post('/:id/start', async (req, res, next) => {
   try {
     const campaignId = Number(req.params.id);
     if (!Number.isFinite(campaignId)) return res.status(400).json({ error: 'Invalid campaign id' });
-    if (req.body?.consent_confirmed !== true) {
-      return res.status(400).json({ error: 'Confirm that the campaign contacts consented to calls before starting' });
+    if (req.body?.consent_confirmed !== true || req.body?.recording_consent_confirmed !== true) {
+      return res.status(400).json({
+        error: 'Confirm that campaign contacts consented to calls and call recording before starting',
+      });
     }
     const campRes = await query('SELECT * FROM campaigns WHERE id=$1', [campaignId]);
     const campaign = campRes.rows[0];
@@ -433,7 +411,10 @@ router.post('/:id/start', async (req, res, next) => {
     if (ready === 0) return res.status(400).json({ error: 'No ready contacts to dial. Upload contacts first.' });
 
     const statusUpdate = await query(
-      "UPDATE campaigns SET status='running' WHERE id=$1 AND status <> 'running' RETURNING id",
+      `UPDATE campaigns
+       SET status='running', recording_consent_confirmed_at=NOW()
+       WHERE id=$1 AND status <> 'running'
+       RETURNING id`,
       [campaignId]
     );
     if (!statusUpdate.rows[0]) {

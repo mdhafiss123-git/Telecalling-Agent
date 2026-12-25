@@ -1,5 +1,7 @@
 import express from 'express';
+import { Readable } from 'node:stream';
 import { query } from '../db/pool.js';
+import { fetchExotelRecording } from '../services/exotel-recording.js';
 
 const router = express.Router();
 const INTEREST_FILTERS = {
@@ -82,7 +84,10 @@ router.get('/', async (req, res, next) => {
                 (cl.status='completed' AND cl.duration_sec > 0) AS answered,
                 cl.dtmf_input,
                 cl.duration_sec,
-                cl.recording_url,
+                (camp.recording_consent_confirmed_at IS NOT NULL
+                 AND camp.recording_consent_confirmed_at <= cl.created_at
+                 AND cl.provider_call_sid IS NOT NULL
+                 AND cl.status='completed') AS recording_available,
                 cl.transcript,
                 cl.classification_reason,
                 cl.created_at AS last_call_at
@@ -99,6 +104,56 @@ router.get('/', async (req, res, next) => {
     });
   } catch (err) {
     next(err);
+  }
+});
+
+router.get('/:contactId/recording', async (req, res, next) => {
+  try {
+    const contactId = Number(req.params.contactId);
+    if (!Number.isSafeInteger(contactId) || contactId < 1) {
+      return res.status(400).json({ error: 'Invalid contact id' });
+    }
+    const result = await query(
+      `SELECT l.provider_call_sid, l.recording_url, l.status, l.created_at,
+              camp.recording_consent_confirmed_at
+       FROM contacts c
+       JOIN campaigns camp ON camp.id=c.campaign_id
+       JOIN LATERAL (
+         SELECT call_log.provider_call_sid, call_log.recording_url, call_log.status
+         FROM call_logs call_log
+         WHERE call_log.contact_id=c.id
+         ORDER BY call_log.created_at DESC, call_log.id DESC
+         LIMIT 1
+       ) l ON TRUE
+       WHERE c.id=$1`,
+      [contactId]
+    );
+    const call = result.rows[0];
+    if (!call) return res.status(404).json({ error: 'Call recording not found' });
+    if (
+      !call.recording_consent_confirmed_at ||
+      !call.created_at ||
+      new Date(call.recording_consent_confirmed_at) > new Date(call.created_at)
+    ) {
+      return res.status(403).json({ error: 'Recording consent has not been confirmed for this campaign' });
+    }
+    if (!call.provider_call_sid || call.status !== 'completed') {
+      return res.status(404).json({ error: 'No completed recording is available for this call' });
+    }
+
+    const recording = await fetchExotelRecording(call.provider_call_sid, call.recording_url);
+    if (!recording) return res.status(404).json({ error: 'Exotel has no recording for this call' });
+    res.setHeader('Content-Type', recording.contentType);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const stream = Readable.fromWeb(recording.response.body);
+    stream.on('error', (streamError) => {
+      console.error('[recording:stream:error]', { message: streamError.message });
+      res.destroy(streamError);
+    });
+    stream.pipe(res);
+  } catch (error) {
+    next(error);
   }
 });
 

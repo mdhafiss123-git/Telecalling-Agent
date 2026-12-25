@@ -8,6 +8,7 @@ import {
   processDtmfInput,
   processStatusUpdate,
 } from '../services/webhook-status.js';
+import { requireDashboardToken } from '../middleware/dashboard-auth.js';
 
 const router = express.Router();
 const parseMultipartWebhook = multer({
@@ -314,7 +315,7 @@ router.post('/exotel/dtmf', requireWebhookToken, parseMultipartWebhook, async (r
   }
 });
 
-router.get('/orphans', async (req, res, next) => {
+router.get('/orphans', requireDashboardToken, async (req, res, next) => {
   try {
     const parsedLimit = Number(req.query.limit);
     const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(1, parsedLimit), 500) : 100;

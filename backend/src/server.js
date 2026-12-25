@@ -1,10 +1,13 @@
 ﻿import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
+import { pathToFileURL } from 'node:url';
 import campaignsRouter from './routes/campaigns.js';
+import exotelGreetingRouter from './routes/exotel-greeting.js';
 import leadsRouter from './routes/leads.js';
 import webhooksRouter from './routes/webhooks.js';
 import { dbHealth } from './db/pool.js';
+import { requireDashboardToken } from './middleware/dashboard-auth.js';
 
 dotenv.config();
 
@@ -24,8 +27,9 @@ app.get('/health', async (_req, res) => {
   });
 });
 
-app.use('/api/campaigns', campaignsRouter);
-app.use('/api/leads', leadsRouter);
+app.use('/api/exotel', exotelGreetingRouter);
+app.use('/api/campaigns', requireDashboardToken, campaignsRouter);
+app.use('/api/leads', requireDashboardToken, leadsRouter);
 app.use('/api/webhooks', webhooksRouter);
 
 app.use((req, res) => {
@@ -41,7 +45,11 @@ app.use((err, _req, res, _next) => {
   });
 });
 
-const port = Number(process.env.PORT || 4000);
-app.listen(port, () => {
-  console.log(`Backend listening on http://localhost:${port}`);
-});
+export { app };
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const port = Number(process.env.PORT || 4000);
+  app.listen(port, () => {
+    console.log(`Backend listening on http://localhost:${port}`);
+  });
+}

@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useMemo, useState } from 'react';
+﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Phone, Upload, Play, Users, ListChecks, Activity, BarChart3, AlertTriangle,
   Search, Download, RefreshCw, CheckCircle2, XCircle, Clock3, ChevronDown, ChevronRight,
@@ -6,6 +6,22 @@ import {
 } from 'lucide-react';
 
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+const DASHBOARD_TOKEN_KEY = 'telecalling-dashboard-token';
+
+function dashboardHeaders(headers = {}) {
+  const token = sessionStorage.getItem(DASHBOARD_TOKEN_KEY);
+  return {
+    ...headers,
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+}
+
+function requestFailed(res, data) {
+  if (res.status === 401) window.dispatchEvent(new Event('dashboard-auth-required'));
+  return new Error([data.error, ...(Array.isArray(data.details) ? data.details : [])]
+    .filter(Boolean)
+    .join(': ') || `Request failed (${res.status})`);
+}
 
 function previewBulkNumbers(text) {
   const seen = new Set();
@@ -33,17 +49,21 @@ function previewBulkNumbers(text) {
 const API = {
   async json(url, opts = {}) {
     const res = await fetch(`${API_BASE}${url}`, {
-      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
       ...opts,
+      headers: dashboardHeaders({ 'Content-Type': 'application/json', ...(opts.headers || {}) }),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error([data.error, ...(Array.isArray(data.details) ? data.details : [])].filter(Boolean).join(': ') || `Request failed (${res.status})`);
+    if (!res.ok) throw requestFailed(res, data);
     return data;
   },
   async form(url, formData) {
-    const res = await fetch(`${API_BASE}${url}`, { method: 'POST', body: formData });
+    const res = await fetch(`${API_BASE}${url}`, {
+      method: 'POST',
+      body: formData,
+      headers: dashboardHeaders(),
+    });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error([data.error, ...(Array.isArray(data.details) ? data.details : [])].filter(Boolean).join(': ') || `Request failed (${res.status})`);
+    if (!res.ok) throw requestFailed(res, data);
     return data;
   },
   getCampaigns: () => API.json('/api/campaigns'),
@@ -62,11 +82,24 @@ const API = {
   addContact: (id, payload) => API.json(`/api/campaigns/${id}/contacts`, { method: 'POST', body: JSON.stringify(payload) }),
   bulkContacts: (id, numbers) => API.json(`/api/campaigns/${id}/contacts/bulk`, { method: 'POST', body: JSON.stringify({ numbers }) }),
   contacts: (id, filter, offset = 0) => API.json(`/api/campaigns/${id}/contacts?filter=${filter}&offset=${offset}&limit=100`),
-  startCampaign: (id) => API.json(`/api/campaigns/${id}/start`, { method: 'POST', body: JSON.stringify({ consent_confirmed: true }) }),
+  startCampaign: (id) => API.json(`/api/campaigns/${id}/start`, {
+    method: 'POST',
+    body: JSON.stringify({ consent_confirmed: true, recording_consent_confirmed: true }),
+  }),
   summary: (id) => API.json(`/api/campaigns/${id}/summary`),
   runs: (id) => API.json(`/api/campaigns/${id}/runs`),
   leads: (params) => API.json(`/api/leads?${new URLSearchParams(params).toString()}`),
   orphans: () => API.json('/api/webhooks/orphans'),
+  recording: async (contactId) => {
+    const res = await fetch(`${API_BASE}/api/leads/${contactId}/recording`, {
+      headers: dashboardHeaders(),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw requestFailed(res, data);
+    }
+    return res.blob();
+  },
 };
 
 const views = [
@@ -150,6 +183,9 @@ function interestLabel(status) {
   return status;
 }
 export default function App() {
+  const [authRequired, setAuthRequired] = useState(false);
+  const [dashboardToken, setDashboardToken] = useState('');
+  const [authError, setAuthError] = useState('');
   const [active, setActive] = useState('launcher');
   const [campaigns, setCampaigns] = useState([]);
   const [selectedId, setSelectedId] = useState('');
@@ -179,6 +215,8 @@ export default function App() {
   const [filterOffset, setFilterOffset] = useState(0);
   const [filterLoading, setFilterLoading] = useState(false);
   const [filterError, setFilterError] = useState(null);
+  const [recordingUrls, setRecordingUrls] = useState({});
+  const recordingObjectUrls = useRef(new Map());
 
   const selectedCampaign = useMemo(() => campaigns.find((c) => String(c.id) === String(selectedId)) || null, [campaigns, selectedId]);
 
@@ -234,6 +272,16 @@ export default function App() {
 
 
   useEffect(() => { refreshCampaigns().catch((e) => setError(e.message)); }, []);
+
+  useEffect(() => {
+    const requireAuth = () => setAuthRequired(true);
+    window.addEventListener('dashboard-auth-required', requireAuth);
+    return () => window.removeEventListener('dashboard-auth-required', requireAuth);
+  }, []);
+
+  useEffect(() => () => {
+    for (const url of recordingObjectUrls.current.values()) URL.revokeObjectURL(url);
+  }, []);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -350,7 +398,7 @@ export default function App() {
   async function onBulkAdd(runAfterAdd = false) {
     if (!selectedId) return setError('Select a campaign first.');
     if (!bulkNumbers.trim()) return setError('Paste at least one phone number.');
-    if (runAfterAdd && !window.confirm('I confirm these campaign contacts have consented to receive calls. Add valid contacts and start the campaign now?')) return;
+    if (runAfterAdd && !window.confirm('I confirm these campaign contacts have consented to receive calls and call recording. Add valid contacts and start the campaign now?')) return;
     setLoading(true); setError(null); setNotice(null);
     try {
       const result = await API.bulkContacts(selectedId, bulkNumbers);
@@ -368,7 +416,7 @@ export default function App() {
 
   async function onStart() {
     if (!selectedId) return setError('Select a campaign first.');
-    if (!window.confirm('I confirm the selected campaign contacts have consented to receive calls. Start calling now?')) return;
+    if (!window.confirm('I confirm the selected campaign contacts have consented to receive calls and call recording. Start calling now?')) return;
     setLoading(true); setError(null); setNotice(null);
     try {
       const data = await API.startCampaign(selectedId);
@@ -378,9 +426,36 @@ export default function App() {
     } catch (err) { setError(err.message); } finally { setLoading(false); }
   }
 
+  async function onDashboardLogin(e) {
+    e.preventDefault();
+    setAuthError('');
+    sessionStorage.setItem(DASHBOARD_TOKEN_KEY, dashboardToken.trim());
+    try {
+      await refreshCampaigns(true);
+      setAuthRequired(false);
+      setDashboardToken('');
+    } catch (err) {
+      sessionStorage.removeItem(DASHBOARD_TOKEN_KEY);
+      setAuthError(err.message);
+    }
+  }
+
+  async function loadRecording(contactId) {
+    try {
+      const blob = await API.recording(contactId);
+      const url = URL.createObjectURL(blob);
+      const previousUrl = recordingObjectUrls.current.get(contactId);
+      if (previousUrl) URL.revokeObjectURL(previousUrl);
+      recordingObjectUrls.current.set(contactId, url);
+      setRecordingUrls((current) => ({ ...current, [contactId]: url }));
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
   function exportLeadsCsv() {
-    const header = ['Name', 'Phone', 'Campaign', 'Interest', 'Call Status', 'Duration (sec)', 'Recording URL', 'Transcript', 'Reason', 'Last Call At'];
-    const rows = leads.map((l) => [l.name || '', l.phone_e164 || '', l.campaign_name || '', l.interest_status || '', l.call_status || '', l.duration_sec ?? '', l.recording_url || '', (l.transcript || '').replace(/\n/g, ' '), (l.classification_reason || '').replace(/\n/g, ' '), l.last_call_at || '']);
+    const header = ['Name', 'Phone', 'Campaign', 'Interest', 'Call Status', 'Duration (sec)', 'Recording Available', 'Transcript', 'Reason', 'Last Call At'];
+    const rows = leads.map((l) => [l.name || '', l.phone_e164 || '', l.campaign_name || '', l.interest_status || '', l.call_status || '', l.duration_sec ?? '', l.recording_available ? 'yes' : 'no', (l.transcript || '').replace(/\n/g, ' '), (l.classification_reason || '').replace(/\n/g, ' '), l.last_call_at || '']);
     const esc = (v) => `"${String(v).replace(/"/g, '""')}"`;
     const csv = [header, ...rows].map((r) => r.map(esc).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -416,6 +491,27 @@ export default function App() {
     { type: 'outcome', value: 'pending_follow_up', label: 'Pending Follow-up', count: s.pending_follow_up },
     { type: 'interest', value: 'all', label: 'All Leads', count: s.total },
   ];
+
+  if (authRequired) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#FAFAFA] px-6 text-[#171717]">
+        <form onSubmit={onDashboardLogin} className="w-full max-w-[420px] rounded-[8px] border border-[#EAEAEA] bg-white p-6">
+          <h1 className="text-[17px] font-semibold">Call Console access</h1>
+          <p className="mt-2 text-[13px] text-[#666666]">Enter the dashboard API token configured by your administrator.</p>
+          <input
+            type="password"
+            autoComplete="current-password"
+            className="mt-4 h-10 w-full rounded-[6px] border border-[#EAEAEA] px-3 text-sm outline-none focus:border-[#171717]"
+            value={dashboardToken}
+            onChange={(e) => setDashboardToken(e.target.value)}
+            required
+          />
+          {authError && <p className="mt-3 text-[13px] text-[#991B1B]">{authError}</p>}
+          <button type="submit" className="mt-4 h-9 rounded-[6px] bg-[#171717] px-4 text-sm font-medium text-white">Continue</button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#FAFAFA] text-[#171717]">
@@ -524,7 +620,7 @@ export default function App() {
                             <td className="px-5 py-3 whitespace-nowrap">{formatDate(c.call_date)}</td>
                             <td className="px-5 py-3">{c.duration_sec ?? 0}s</td>
                             <td className="px-5 py-3">{c.attempts ?? 0}</td>
-                            <td className="px-5 py-3">{c.recording_url ? 'Available' : 'Unavailable'}</td>
+                            <td className="px-5 py-3">{c.recording_available ? 'Available' : 'Unavailable'}</td>
                             <td className="px-5 py-3">{c.transcript ? 'Available' : 'Unavailable'}</td>
                           </tr>
                         ))}
@@ -634,7 +730,7 @@ export default function App() {
                     </button>
                   </div>
                   <div className="mt-4 rounded-[6px] border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2.5 text-[12px] text-[#92400E]">
-                    Real calls require complete Exotel configuration and consented contacts. Campaign pitch playback depends on the configured Exotel flow and has not been live-verified; TTS mode stores text but does not generate audio. Simulation requires EXOTEL_DEV_MODE=true and NODE_ENV=development.
+                    Real calls require complete Exotel configuration and consent for calls and recording. Upload pitches as mono 8 kHz MP3 or 16-bit PCM WAV. Simulation requires EXOTEL_DEV_MODE=true and NODE_ENV=development.
                   </div>
                 </div>
               </div>
@@ -811,7 +907,13 @@ export default function App() {
                               <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
                                 <div>
                                   <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#666666]">Recording</p>
-                                  {l.recording_url ? <audio controls className="mt-2 w-full" src={l.recording_url} /> : <p className="mt-2 text-[13px] text-[#888888]">No recording URL.</p>}
+                                  {l.recording_available ? (
+                                    recordingUrls[l.contact_id] ? (
+                                      <audio controls className="mt-2 w-full" src={recordingUrls[l.contact_id]} />
+                                    ) : (
+                                      <button onClick={() => loadRecording(l.contact_id)} className="mt-2 rounded-[6px] border border-[#EAEAEA] bg-white px-3 py-2 text-[13px] font-medium hover:bg-[#F5F5F5]">Load secure recording</button>
+                                    )
+                                  ) : <p className="mt-2 text-[13px] text-[#888888]">No consented completed recording is available.</p>}
                                   <p className="mt-2 break-all font-mono text-[11px] text-[#888888]">Provider SID: <span className="text-[#666666]">{l.provider_call_sid || '-'}</span></p>
                                   <p className="mt-1 text-[12px] text-[#666666]">DTMF response: <span className="font-mono text-[#171717]">{l.dtmf_input || 'Unavailable'}</span> · Follow-up: <span className="text-[#171717]">{l.pending_follow_up ? 'Pending' : 'No'}</span></p>
                                 </div>

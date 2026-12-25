@@ -144,7 +144,10 @@ test('validates Exotel configuration before changing campaign or contact state',
   const response = await fetch(`${baseUrl}/12/start`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ consent_confirmed: true }),
+    body: JSON.stringify({
+      consent_confirmed: true,
+      recording_consent_confirmed: true,
+    }),
   });
   const body = await response.json();
 

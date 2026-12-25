@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
   pitch_audio_path TEXT,
   status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'running', 'paused', 'completed')),
   max_retries INT NOT NULL DEFAULT 1 CHECK (max_retries >= 0),
+  recording_consent_confirmed_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT campaigns_pitch_check CHECK (
     (pitch_mode = 'tts' AND pitch_text IS NOT NULL AND length(trim(pitch_text)) > 0)

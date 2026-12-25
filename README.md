@@ -55,6 +55,8 @@ Frontend runs on http://localhost:5173 and proxies /api to the backend (see ite
 - GET /api/campaigns/:id/summary
 - GET /api/campaigns/:id/runs
 - GET /api/leads?interest=yes|no|uncertain|all&search=
+- GET /api/leads/:contactId/recording
+- GET|HEAD /api/exotel/greeting?token=<EXOTEL_WEBHOOK_TOKEN>
 - POST /api/webhooks/telephony/status
 - POST /api/webhooks/telephony/transcript
 - POST /api/webhooks/exotel/dtmf
@@ -63,7 +65,7 @@ Frontend runs on http://localhost:5173 and proxies /api to the backend (see ite
 - Replace in-process queue with Redis/BullMQ worker.
 - Connect the campaign pitch fields to the configured Exotel flow's Play/Voicebot applets for audible dynamic playback.
 - Integrate Sarvam STT/TTS and recording storage.
-- Add auth, multi-tenant white-label config, and retention jobs.
+- Add multi-tenant white-label config and retention jobs.
 
 ## Exotel outbound calls
 
@@ -88,12 +90,18 @@ The default flow callback is acknowledged and reconciled by Call SID, including 
 
 ## Campaign pitch media, DTMF, and reporting
 
-Audio file uploads use a private Supabase Storage bucket. Configure `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` on the backend only; optionally set `SUPABASE_AUDIO_BUCKET` (defaults to `campaign-audio`) and create that private bucket in Supabase first. Uploads accept MP3/WAV files up to 5 MB and create short-lived signed URLs. The service-role key must never be exposed to the frontend.
+Set a random `DASHBOARD_API_TOKEN` of at least 32 characters on the backend. The Call Console requests it once per browser session; campaign, contact, lead, orphan, and recording APIs require its Bearer token. Do not put this token in a frontend build variable. Exotel greeting/status/DTMF requests continue to use the separate `EXOTEL_WEBHOOK_TOKEN`.
 
-The campaign editor now saves TTS text, validates MP3/WAV uploads, and accepts public HTTPS MP3/WAV URLs. The repository does **not** contain a supported server-side TTS engine, and it does not generate audio from `pitch_text`. The existing Exotel call request passes campaign pitch metadata in `CustomField`; that alone does not make the pitch audible. Audio playback is also not confirmed until the configured Exotel flow consumes the audio URL and plays it.
+Audio file uploads use a private Supabase Storage bucket. Configure `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` on the backend only; optionally set `SUPABASE_AUDIO_BUCKET` (defaults to `campaign-audio`) and create that private bucket in Supabase first. Uploads accept MP3/WAV files up to 5 MB and enforce mono 8 kHz MP3 or 8 kHz mono, 16-bit PCM WAV. The service-role key must never be exposed to the frontend.
 
-The application has a token-authenticated DTMF endpoint at `POST /api/webhooks/exotel/dtmf`. The configured Exotel flow must explicitly send gathered digits and the original `CallSid` to this endpoint. For a first Gather action, use the public Render URL with `/api/webhooks/exotel/dtmf?token=<EXOTEL_WEBHOOK_TOKEN>&attempt=1`; preserve `CustomField` values (`contact_id` and `attempt_number`) in the callback. The endpoint returns ExoML for valid/invalid digits. Add the campaign-specific pitch playback and Gather step in the Exotel flow **only if the account's applet supports passing `CustomField`, invoking an HTTP action, and consuming its ExoML response**. An App Bazaar Passthru that only routes status codes is not sufficient. No account-specific flow configuration was available here, so the exact dashboard applet sequence and dynamic field expressions cannot be verified or safely prescribed. Exotel's documented [Gather timeout behavior](https://developer.exotel.com/docs/exoml/verbs/gather) falls through to the next verb without invoking the action URL; this current Connect Flow integration therefore cannot persist a no-input response as uncertain without an additional supported timeout event/callback integration.
+Enter this endpoint in the Exotel Greeting applet's **Read Text like a robot** textbox, replacing the placeholders with the deployed HTTPS backend base URL and existing webhook secret:
 
-No automatic transcription service is configured, and no recording retrieval/proxy is implemented. Reporting shows recording/transcript as unavailable until actual callback data supplies them. The application has no user authentication or authorization layer; confirmation in the UI is an accidental-call safeguard, not access control. Restrict campaign APIs at the deployment boundary before exposing them publicly.
+`https://<deployed-backend-host>/api/exotel/greeting?token=<EXOTEL_WEBHOOK_TOKEN>`
 
-Before declaring playback, DTMF, recording, or transcription complete, publish the account-specific Exotel flow and verify it using a consented test phone, then confirm the Call SID, actual audio, keypad callback, status callback, and stored database rows. Automated tests use mocked provider calls and never place calls.
+The endpoint supports GET and HEAD, responds with the exact `Content-Type: text/plain`, and finds the campaign by CallSid or by matching the call's `contact_id` and `campaign_id` CustomField against the database. For TTS campaigns it returns the saved pitch text for Exotel's built-in TTS; uploaded audio is returned as a short-lived signed URL to the private bucket, and audio URL campaigns return their validated HTTPS MP3/WAV URL. To use an external TTS service when Exotel's built-in TTS cannot be used, configure `EXOTEL_TTS_FALLBACK_URL` (and optionally `EXOTEL_TTS_FALLBACK_TOKEN`) to an existing HTTPS endpoint that accepts JSON `{text, format, sample_rate_hz, channels, bit_depth}` and returns compatible MP3/WAV bytes. The fallback is off by default, incurs no service purchase, and its audio is validated and placed in private Supabase Storage.
+
+For DTMF, configure a Gather action with **Method: POST**, **numDigits: 1**, **timeout: 5**, and action URL `https://<deployed-backend-host>/api/webhooks/exotel/dtmf?token=<EXOTEL_WEBHOOK_TOKEN>&attempt=1`. Keep the original CallSid in the flow; Exotel posts `DigitsPressed` and `CallSid` to the action URL, and the endpoint returns the next ExoML response. Retries use `attempt=2`. A Gather timeout does not call the action URL: Exotel falls through to the next verb, so a no-input event cannot be saved by this endpoint alone. Add an Exotel-supported timeout callback/action if uncertain/no-input outcomes must be recorded; otherwise use a timeout Say/Hangup branch and do not claim a stored no-input result. See the [official Gather documentation](https://developer.exotel.com/docs/exoml/verbs/gather).
+
+Campaign start requires the operator to confirm both call consent and recording consent; the confirmation timestamp is stored per campaign. Before enabling recording, configure the Exotel Connect applet's **Record Call** setting (or the account's approved recording setting) and a Greeting disclosure that informs the customer and provides any required opt-out. Exotel provides RecordingUrl in the status callback or through the Call Details API. Leads & Reporting retrieves fresh provider recordings when needed and streams them only through an authenticated, consent-gated backend endpoint; it does not expose provider URLs. Apply `database/migrations/20261225_add_recording_consent.sql` to existing databases before deployment.
+
+The deployed Exotel flow, exact provider hostname, account recording permissions, TTS fallback availability, and customer-side consent/disclosure text must be confirmed in the Exotel account. Tests use mocked provider responses and do not place live calls.
